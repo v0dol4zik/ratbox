@@ -111,6 +111,7 @@ func Load(path string) (*Store, error) {
 	if s.Version == 0 {
 		s.Version = currentVersion
 	}
+	s.repairNodeIDs()
 	s.repairNodeTags()
 	return s, nil
 }
@@ -166,28 +167,62 @@ func (s *Store) AddSubscription(name, subURL string, nodes []*model.Node) *Subsc
 // ReplaceSubNodes removes all nodes of the subscription and appends new ones,
 // assigning tags that are unique across both remaining and incoming nodes.
 func ReplaceSubNodes(s *Store, sub *Subscription, nodes []*model.Node) {
+	old := s.NodesOfSub(sub.ID)
+	matched := make([]bool, len(old))
+	for _, n := range nodes {
+		// Prefer an exact name+identity match, then allow a provider rename.
+		// Tracking matched entries also keeps duplicate outbounds distinct.
+		idx := findMatchingNode(old, matched, n, true)
+		if idx < 0 {
+			idx = findMatchingNode(old, matched, n, false)
+		}
+		if idx >= 0 {
+			n.ID = old[idx].ID
+			matched[idx] = true
+		} else {
+			n.ID = NewID()
+		}
+	}
+
 	seen := reservedNodeTags()
 	kept := s.Nodes[:0]
 	for _, n := range s.Nodes {
 		if n.SubID != sub.ID {
 			kept = append(kept, n)
 			seen[n.Tag] = true
-		} else if n.ID == s.ActiveNodeID {
-			s.ActiveNodeID = ""
 		}
 	}
 	s.Nodes = kept
 	for _, n := range nodes {
 		n.Tag = uniqueNodeTag(n.Tag, seen)
-		n.ID = NewID()
 		n.SubID = sub.ID
 		s.Nodes = append(s.Nodes, n)
 	}
+	if s.ActiveNodeID != "" && s.Node(s.ActiveNodeID) == nil {
+		s.ActiveNodeID = ""
+	}
+}
+
+func findMatchingNode(old []*model.Node, matched []bool, node *model.Node, sameTag bool) int {
+	identity := node.Identity()
+	for i, candidate := range old {
+		if matched[i] || candidate.Identity() != identity {
+			continue
+		}
+		if sameTag && candidate.Tag != node.Tag {
+			continue
+		}
+		return i
+	}
+	return -1
 }
 
 // ClearSubscription removes all nodes of the subscription but keeps the
 // subscription itself (its url), so a later update re-imports them.
 func (s *Store) ClearSubscription(id string) {
+	if s.ActiveSubID == id {
+		s.ActiveSubID = ""
+	}
 	var nodes []*model.Node
 	for _, n := range s.Nodes {
 		if n.SubID != id {
@@ -208,6 +243,9 @@ func (s *Store) RenameSubscription(id, name string) {
 
 // RemoveSubscription deletes a subscription and its nodes.
 func (s *Store) RemoveSubscription(id string) {
+	if s.ActiveSubID == id {
+		s.ActiveSubID = ""
+	}
 	var subs []*Subscription
 	for _, sub := range s.Subs {
 		if sub.ID == id {
@@ -241,12 +279,27 @@ func (s *Store) RemoveNode(id string) {
 }
 
 func (s *Store) Node(id string) *model.Node {
+	if id == "" {
+		return nil
+	}
 	for _, n := range s.Nodes {
 		if n.ID == id {
 			return n
 		}
 	}
 	return nil
+}
+
+// AddManualNode appends a share-link node with the same invariants as nodes
+// loaded from disk: a stable unique id, a unique tag and no subscription.
+func (s *Store) AddManualNode(node *model.Node) {
+	node.ID = NewID()
+	node.Tag = s.UniqueTag(node.Tag)
+	node.SubID = ""
+	s.Nodes = append(s.Nodes, node)
+	if s.ActiveNodeID == "" {
+		s.ActiveNodeID = node.ID
+	}
 }
 
 func (s *Store) Sub(id string) *Subscription {
@@ -282,6 +335,19 @@ func (s *Store) repairNodeTags() {
 	seen := reservedNodeTags()
 	for _, n := range s.Nodes {
 		n.Tag = uniqueNodeTag(n.Tag, seen)
+	}
+}
+
+func (s *Store) repairNodeIDs() {
+	seen := make(map[string]bool, len(s.Nodes))
+	for _, n := range s.Nodes {
+		if n == nil {
+			continue
+		}
+		if n.ID == "" || seen[n.ID] {
+			n.ID = NewID()
+		}
+		seen[n.ID] = true
 	}
 }
 

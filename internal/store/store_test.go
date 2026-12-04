@@ -131,6 +131,97 @@ func TestSubscriptionNodesGetUniqueTagsWithinBatch(t *testing.T) {
 	}
 }
 
+func TestLoadRepairsMissingAndDuplicateNodeIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	s := &Store{
+		path:      path,
+		Version:   currentVersion,
+		MixedPort: 12334,
+		Nodes: []*model.Node{
+			{Tag: "empty"},
+			{ID: "duplicate", Tag: "first"},
+			{ID: "duplicate", Tag: "second"},
+		},
+		ActiveNodeID: "duplicate",
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Nodes) != 3 {
+		t.Fatalf("node count changed to %d", len(loaded.Nodes))
+	}
+	seen := make(map[string]bool)
+	for _, n := range loaded.Nodes {
+		if n.ID == "" || seen[n.ID] {
+			t.Fatalf("invalid repaired id %q", n.ID)
+		}
+		seen[n.ID] = true
+	}
+	if loaded.ActiveNodeID != loaded.Nodes[1].ID {
+		t.Fatalf("active id = %q, want first duplicate %q", loaded.ActiveNodeID, loaded.Nodes[1].ID)
+	}
+}
+
+func TestReplaceSubNodesPreservesIdentityAndActiveSelection(t *testing.T) {
+	s, err := Load(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := s.AddSubscription("test", "https://example.test", []*model.Node{
+		{Tag: "one", Outbound: []byte(`{"type":"vmess","server":"one.example.test","server_port":443}`)},
+		{Tag: "two", Outbound: []byte(`{"type":"vmess","server":"two.example.test","server_port":443}`)},
+	})
+	selectedID := s.Nodes[1].ID
+	s.ActiveNodeID = selectedID
+
+	ReplaceSubNodes(s, sub, []*model.Node{
+		{Tag: "renamed", Outbound: []byte(`{"type":"vmess","server":"two.example.test","server_port":443}`)},
+		{Tag: "one", Outbound: []byte(`{"type":"vmess","server":"one.example.test","server_port":443}`)},
+	})
+	if s.ActiveNodeID != selectedID {
+		t.Fatalf("active id = %q, want preserved %q", s.ActiveNodeID, selectedID)
+	}
+	active := s.Node(selectedID)
+	if active == nil || active.Tag != "renamed" {
+		t.Fatalf("selected node was not matched by identity: %#v", active)
+	}
+
+	ReplaceSubNodes(s, sub, []*model.Node{{Tag: "other", Outbound: []byte(`{"type":"direct"}`)}})
+	if s.ActiveNodeID != "" {
+		t.Fatalf("removed active node left stale id %q", s.ActiveNodeID)
+	}
+}
+
+func TestManualNodesAndPinnedSubscriptionInvariants(t *testing.T) {
+	s, err := Load(filepath.Join(t.TempDir(), "store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AddManualNode(&model.Node{Tag: "manual"})
+	s.AddManualNode(&model.Node{Tag: "manual"})
+	if len(s.Nodes) != 2 || s.Nodes[0].ID == "" || s.Nodes[1].ID == "" || s.Nodes[0].ID == s.Nodes[1].ID {
+		t.Fatalf("invalid manual nodes: %#v", s.Nodes)
+	}
+	if s.ActiveNodeID != s.Nodes[0].ID {
+		t.Fatalf("first manual node was not selected")
+	}
+	s.RemoveNode(s.Nodes[0].ID)
+	if len(s.Nodes) != 1 {
+		t.Fatalf("removing one manual node left %d", len(s.Nodes))
+	}
+
+	sub := s.AddSubscription("test", "https://example.test", nil)
+	s.ActiveSubID = sub.ID
+	s.RemoveSubscription(sub.ID)
+	if s.ActiveSubID != "" {
+		t.Fatalf("stale active subscription %q", s.ActiveSubID)
+	}
+}
+
 func assertTags(t *testing.T, nodes []*model.Node, want []string) {
 	t.Helper()
 	got := make([]string, 0, len(nodes))

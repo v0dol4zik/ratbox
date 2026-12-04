@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -884,6 +883,7 @@ func (a *App) resetClient() {
 // ---------------------------------------------------------------------------
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	defer a.clampCursors()
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
@@ -1095,6 +1095,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			a.status, a.statusErr = fmt.Sprintf("subscription %q: %d nodes", subObj.Name, len(m.nodes)), false
+			if !a.subscriptionAffectsTunnel(subObj.ID) {
+				return a, nil
+			}
 			return a, a.restartCoreCmd()
 		}
 		subObj := a.store.Sub(m.subID)
@@ -1116,11 +1119,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		store.ReplaceSubNodes(a.store, subObj, m.nodes)
+		a.pruneLatency()
 		if err := a.store.Save(); err != nil {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
 			return a, nil
 		}
 		a.status, a.statusErr = fmt.Sprintf("%s: %d nodes", m.reason, len(m.nodes)), false
+		if !a.subscriptionAffectsTunnel(subObj.ID) {
+			return a, nil
+		}
 		return a, a.restartCoreCmd()
 
 	case linkParsedMsg:
@@ -1129,12 +1136,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		node := m.node
-		node.Tag = a.store.UniqueTag(node.Tag)
-		node.SubID = ""
-		a.store.Nodes = append(a.store.Nodes, node)
-		if a.store.ActiveNodeID == "" {
-			a.store.ActiveNodeID = node.ID
-		}
+		a.store.AddManualNode(node)
 		if err := a.store.Save(); err != nil {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
 			return a, nil
@@ -1196,6 +1198,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	defer a.clampCursors()
 	if a.inputActive {
 		switch k.Type {
 		case tea.KeyEnter:
@@ -1557,6 +1560,23 @@ func deepCopyNodes(src []*model.Node) []*model.Node {
 	return out
 }
 
+func (a *App) clampCursors() {
+	if a.nodeIdx < 0 || len(a.store.Nodes) == 0 {
+		a.nodeIdx = 0
+	} else if a.nodeIdx >= len(a.store.Nodes) {
+		a.nodeIdx = len(a.store.Nodes) - 1
+	}
+	if a.subIdx < 0 || len(a.store.Subs) == 0 {
+		a.subIdx = 0
+	} else if a.subIdx >= len(a.store.Subs) {
+		a.subIdx = len(a.store.Subs) - 1
+	}
+}
+
+func (a *App) subscriptionAffectsTunnel(subID string) bool {
+	return a.store.ActiveSubID == "" || a.store.ActiveSubID == subID
+}
+
 // subInfoFields unpacks provider metadata for UpdateSubMeta (0s when absent).
 func subInfoFields(info *sub.SubscriptionInfo) (upload, download, total, expire int64) {
 	if info == nil {
@@ -1572,24 +1592,12 @@ func nodesEqual(a, b []*model.Node) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	key := func(n *model.Node) string {
-		var m map[string]any
-		if err := json.Unmarshal(n.Outbound, &m); err != nil {
-			return string(n.Outbound)
-		}
-		delete(m, "tag")
-		data, err := json.Marshal(m)
-		if err != nil {
-			return string(n.Outbound)
-		}
-		return string(data)
-	}
 	counts := make(map[string]int, len(a))
 	for _, n := range a {
-		counts[key(n)]++
+		counts[n.Identity()]++
 	}
 	for _, n := range b {
-		k := key(n)
+		k := n.Identity()
 		counts[k]--
 		if counts[k] < 0 {
 			return false

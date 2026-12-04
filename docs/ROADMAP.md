@@ -5,6 +5,16 @@ here in the same commit.
 
 ## Unreleased
 
+### Stable refresh and cursor state
+
+- [x] manual and legacy nodes receive unique ids; refreshes reuse ids by
+        outbound identity, preserve the active selection and clear stale
+        profile ids without dropping nodes
+- [x] node/subscription cursors are clamped after every update, removed-node
+        latency is pruned, and updates outside the active profile do not
+        request a core restart. Repro regressions cover the former cursor
+        panic, empty manual ids, duplicate legacy ids and renamed active nodes
+
 ### Unique outbound tags
 
 - [x] subscription imports and refreshes assign tags unique within the batch

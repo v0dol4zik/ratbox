@@ -17,6 +17,25 @@ type Node struct {
 	Outbound json.RawMessage `json:"outbound"`
 }
 
+// Identity returns a stable representation of the outbound configuration
+// without its display tag. It is used to match nodes across subscription
+// refreshes; JSON object keys are sorted by encoding/json.
+func (n *Node) Identity() string {
+	if n == nil {
+		return ""
+	}
+	var outbound map[string]any
+	if err := json.Unmarshal(n.Outbound, &outbound); err != nil {
+		return string(n.Outbound)
+	}
+	delete(outbound, "tag")
+	data, err := json.Marshal(outbound)
+	if err != nil {
+		return string(n.Outbound)
+	}
+	return string(data)
+}
+
 // outbound is a minimal decoded view of a sing-box outbound.
 type outbound struct {
 	Type       string `json:"type"`
