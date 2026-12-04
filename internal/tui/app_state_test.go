@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -119,6 +120,24 @@ func TestSubscriptionRenderRedactsURLAndControls(t *testing.T) {
 func TestErrShortKeepsUTF8(t *testing.T) {
 	if got := errShort(errors.New(strings.Repeat("я", 100))); !utf8.ValidString(got) {
 		t.Fatalf("invalid UTF-8 in %q", got)
+	}
+}
+
+func TestInvalidPartialRefreshKeepsLastGoodNodes(t *testing.T) {
+	badVMess := base64.StdEncoding.EncodeToString([]byte(`{"add":"example.test","port":70000,"id":"uuid"}`))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("vless://uuid@1.2.3.4:443?type=tcp&security=tls#New\nvmess://" + badVMess))
+	}))
+	defer srv.Close()
+	a := newStateTestApp(t)
+	a.store.AddSubscription("test", srv.URL, []*model.Node{{Tag: "old", Outbound: []byte(`{"type":"direct"}`)}})
+	msg := a.updateSubCmd()().(subFetchedMsg)
+	if msg.err == nil {
+		t.Fatal("partial invalid refresh succeeded")
+	}
+	a.Update(msg)
+	if len(a.store.Nodes) != 1 || a.store.Nodes[0].Tag != "old" {
+		t.Fatal("partial invalid refresh replaced last-good nodes")
 	}
 }
 

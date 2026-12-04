@@ -5,6 +5,21 @@ here in the same commit.
 
 ## Unreleased
 
+### Strict, compatible imports
+
+- [x] VMess preserves `ps` and validates full integer ports; unknown TLS
+        security is rejected, TUIC `disable_sni` no longer disables certificate
+        verification, and required credentials are checked before core launch
+- [x] Hysteria2 `pinSHA256` maps to sing-box certificate public-key pinning;
+        Clash Trojan honors `skip-cert-verify`, and Clash Hysteria2 pins are
+        preserved in both common key spellings
+- [x] import reports distinguish unsupported entries from malformed supported
+        ones. Unsupported nodes are reported as skipped; a partial invalid
+        refresh is rejected before it can replace last-good nodes
+- [x] regressions cover invalid ports, VMess names, TLS verification, pins,
+        partial refreshes and unsupported counts; parser race tests and real
+        sing-box 1.14.4 config checks pass
+
 ### Private, bounded subscription fetches
 
 - [x] all User-Agent fallbacks share one overall deadline and one cloned

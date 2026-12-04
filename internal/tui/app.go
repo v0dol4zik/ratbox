@@ -134,6 +134,7 @@ type subFetchedMsg struct {
 	scope       string
 	deviceID    string
 	hwidRetried bool
+	skipped     int
 }
 
 // linkParsedMsg carries a single parsed share link node.
@@ -859,6 +860,7 @@ func (a *App) subFetchCmdWithID(raw string, add bool, subID, reason string, auto
 			auto: auto, op: op, scope: scope, deviceID: deviceID, hwidRetried: retried}
 		if res != nil {
 			msg.nodes, msg.info, msg.fname = res.Nodes, res.Info, res.Filename
+			msg.skipped = res.Skipped
 		}
 		msg.err = err
 		if errors.Is(err, sub.ErrDeviceIDRequired) {
@@ -1238,7 +1240,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.status, a.statusErr = "save failed: "+err.Error(), true
 				return a, nil
 			}
-			a.status, a.statusErr = fmt.Sprintf("subscription %q: %d nodes", subObj.Name, len(m.nodes)), false
+			a.status = fmt.Sprintf("subscription %q: %d nodes%s", subObj.Name, len(m.nodes), skippedSuffix(m.skipped))
+			a.statusErr = m.skipped > 0
 			if !a.subscriptionAffectsTunnel(subObj.ID) {
 				return a, nil
 			}
@@ -1262,7 +1265,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.status, a.statusErr = "save failed: "+err.Error(), true
 				return a, nil
 			}
-			a.status, a.statusErr = fmt.Sprintf("%s: up to date (%d nodes)", subObj.Name, len(m.nodes)), false
+			a.status = fmt.Sprintf("%s: up to date (%d nodes)%s", subObj.Name, len(m.nodes), skippedSuffix(m.skipped))
+			a.statusErr = m.skipped > 0
 			return a, nil
 		}
 		a.cancelTestSweep()
@@ -1272,7 +1276,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
 			return a, nil
 		}
-		a.status, a.statusErr = fmt.Sprintf("%s: %d nodes", m.reason, len(m.nodes)), false
+		a.status = fmt.Sprintf("%s: %d nodes%s", m.reason, len(m.nodes), skippedSuffix(m.skipped))
+		a.statusErr = m.skipped > 0
 		if !a.subscriptionAffectsTunnel(subObj.ID) {
 			return a, nil
 		}
@@ -1794,6 +1799,13 @@ func subInfoFields(info *sub.SubscriptionInfo) (upload, download, total, expire 
 		return 0, 0, 0, 0
 	}
 	return info.Upload, info.Download, info.Total, info.Expire
+}
+
+func skippedSuffix(skipped int) string {
+	if skipped == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; %d unsupported skipped", skipped)
 }
 
 // nodesEqual compares two node lists by outbound identity (everything except

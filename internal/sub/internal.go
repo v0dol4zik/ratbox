@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -12,21 +13,21 @@ import (
 
 // buildTLS builds a sing-box tls block from common share link params.
 // security: none|tls|reality (default "" => no tls unless defaultTLS).
-func buildTLS(q url.Values, defaultTLS bool) map[string]any {
+func buildTLS(q url.Values, defaultTLS bool) (map[string]any, error) {
 	security := strings.ToLower(q.Get("security"))
 	if security == "" {
 		if defaultTLS {
 			security = "tls"
 		} else {
-			return nil
+			return nil, nil
 		}
 	}
 	switch security {
 	case "none", "0":
-		return nil
+		return nil, nil
 	case "tls", "reality":
 	default:
-		return nil
+		return nil, fmt.Errorf("unsupported TLS security %q", security)
 	}
 	tls := map[string]any{"enabled": true}
 	if sni := q.Get("sni"); sni != "" {
@@ -66,7 +67,7 @@ func buildTLS(q url.Values, defaultTLS bool) map[string]any {
 		}
 		tls["reality"] = reality
 	}
-	return tls
+	return tls, nil
 }
 
 // buildTransport builds a sing-box transport block.
@@ -174,6 +175,9 @@ func base64Decode(s string) ([]byte, error) {
 func anyToInt(v any) (int, bool) {
 	switch n := v.(type) {
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < -1<<31 || n > 1<<31-1 {
+			return 0, false
+		}
 		return int(n), true
 	case int:
 		return n, true
@@ -186,8 +190,8 @@ func anyToInt(v any) (int, bool) {
 		}
 		return int(i), true
 	case string:
-		i := 0
-		if _, err := fmt.Sscanf(n, "%d", &i); err == nil {
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		if err == nil {
 			return i, true
 		}
 	}

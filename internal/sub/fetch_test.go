@@ -184,6 +184,48 @@ func TestFetchRejectsOversizedResponse(t *testing.T) {
 	}
 }
 
+func TestParseReportSeparatesInvalidAndUnsupported(t *testing.T) {
+	badVMess := base64.StdEncoding.EncodeToString([]byte(`{"add":"example.test","port":70000,"id":"uuid"}`))
+	body := fetchRealLink + "\nvmess://" + badVMess
+	report, err := ParseSubscriptionBodyReport(body)
+	if err != nil || len(report.Nodes) != 1 || report.Invalid != 1 || report.Skipped != 0 {
+		t.Fatalf("unexpected link report: %+v, %v", report, err)
+	}
+
+	clash := "proxies:\n" +
+		"  - {name: good, type: trojan, server: example.test, port: 443, password: pw}\n" +
+		"  - {name: unsupported, type: socks5, server: example.test, port: 1080}\n"
+	report, err = ParseSubscriptionBodyReport(clash)
+	if err != nil || len(report.Nodes) != 1 || report.Invalid != 0 || report.Skipped != 1 {
+		t.Fatalf("unexpected clash report: %+v, %v", report, err)
+	}
+}
+
+func TestFetchRejectsPartialInvalidImport(t *testing.T) {
+	badVMess := base64.StdEncoding.EncodeToString([]byte(`{"add":"example.test","port":70000,"id":"uuid"}`))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fetchRealLink + "\nvmess://" + badVMess))
+	}))
+	defer srv.Close()
+	if _, err := Fetch(srv.URL, 5*time.Second, "", ""); err == nil || !strings.Contains(err.Error(), "refusing a partial import") {
+		t.Fatalf("partial invalid import was accepted: %v", err)
+	}
+}
+
+func TestFetchReportsUnsupportedNodes(t *testing.T) {
+	body := `{"outbounds":[` +
+		`{"type":"vless","tag":"ok","server":"1.2.3.4","server_port":443,"uuid":"u"},` +
+		`{"type":"vless","tag":"xh","server":"1.2.3.4","server_port":443,"uuid":"u","transport":{"type":"xhttp"}}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	res, err := FetchSub(srv.URL, 5*time.Second, "", "")
+	if err != nil || res.Skipped != 1 || res.Invalid != 0 || len(res.Nodes) != 1 {
+		t.Fatalf("unexpected fetch report: %+v, %v", res, err)
+	}
+}
+
 func TestSafeTextRemovesTerminalControls(t *testing.T) {
 	got := SafeText("ok\x1b]0;title\a\nnext\u200d")
 	if strings.ContainsAny(got, "\x1b\a\n\r\t") || strings.Contains(got, "\u200d") {

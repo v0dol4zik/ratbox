@@ -18,11 +18,12 @@ func ParseLink(raw string) (*model.Node, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse uri: %w", err)
+		return nil, fmt.Errorf("parse uri: invalid share link")
 	}
 	var (
 		outbound map[string]any
 		proto    string
+		name     string
 	)
 	switch strings.ToLower(u.Scheme) {
 	case "vless":
@@ -31,6 +32,9 @@ func ParseLink(raw string) (*model.Node, error) {
 	case "vmess":
 		outbound, err = parseVMess(raw)
 		proto = "vmess"
+		if err == nil {
+			name = vmessName(raw)
+		}
 	case "ss":
 		outbound, err = parseShadowsocksLink(u)
 		proto = "shadowsocks"
@@ -51,6 +55,9 @@ func ParseLink(raw string) (*model.Node, error) {
 	}
 	tag := SafeText(decodeFragment(u.Fragment))
 	if tag == "" {
+		tag = SafeText(name)
+	}
+	if tag == "" {
 		tag = fmt.Sprintf("%v:%v", outbound["server"], outbound["server_port"])
 	}
 	data, err := json.Marshal(outbound)
@@ -58,6 +65,21 @@ func ParseLink(raw string) (*model.Node, error) {
 		return nil, err
 	}
 	return &model.Node{Tag: tag, Protocol: proto, Outbound: data}, nil
+}
+
+func vmessName(raw string) string {
+	payload := strings.TrimPrefix(strings.TrimSpace(raw), "vmess://")
+	decoded, err := base64Decode(payload)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		PS string `json:"ps"`
+	}
+	if err := json.Unmarshal(decoded, &meta); err != nil {
+		return ""
+	}
+	return meta.PS
 }
 
 func decodeFragment(f string) string {
@@ -95,7 +117,11 @@ func parseVLESS(u *url.URL) (map[string]any, error) {
 	if flow := q.Get("flow"); flow != "" {
 		out["flow"] = flow
 	}
-	if tls := buildTLS(q, false); tls != nil {
+	tls, tlsErr := buildTLS(q, false)
+	if tlsErr != nil {
+		return nil, tlsErr
+	}
+	if tls != nil {
 		out["tls"] = tls
 	}
 	tr, terr := buildTransport(q.Get("type"), q)
@@ -143,9 +169,9 @@ func parseVMess(raw string) (map[string]any, error) {
 	if v.Add == "" || v.ID == "" {
 		return nil, fmt.Errorf("vmess: missing address or uuid")
 	}
-	port, _ := anyToInt(v.Port)
-	if port == 0 {
-		return nil, fmt.Errorf("vmess: missing port")
+	port, ok := anyToInt(v.Port)
+	if !ok || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("vmess: invalid port")
 	}
 	out := map[string]any{
 		"type":        "vmess",
@@ -172,6 +198,9 @@ func parseVMess(raw string) (map[string]any, error) {
 	if v.Sni != "" {
 		q.Set("sni", v.Sni)
 	}
+	if v.Host != "" {
+		q.Set("host", v.Host)
+	}
 	if v.Alpn != "" {
 		q.Set("alpn", v.Alpn)
 	}
@@ -179,7 +208,11 @@ func parseVMess(raw string) (map[string]any, error) {
 		q.Set("fp", v.Fp)
 	}
 	if v.Tls != "" {
-		if tls := buildTLS(q, false); tls != nil {
+		tls, tlsErr := buildTLS(q, false)
+		if tlsErr != nil {
+			return nil, tlsErr
+		}
+		if tls != nil {
 			out["tls"] = tls
 		}
 	}
@@ -246,6 +279,9 @@ func parseShadowsocksLink(u *url.URL) (map[string]any, error) {
 		method, password = parts[0], parts[1]
 	} else {
 		return nil, fmt.Errorf("ss: missing userinfo")
+	}
+	if method == "" || password == "" {
+		return nil, fmt.Errorf("ss: missing method or password")
 	}
 
 	if pluginParam := u.Query().Get("plugin"); pluginParam != "" {
@@ -323,7 +359,11 @@ func parseTrojan(u *url.URL) (map[string]any, error) {
 	if q.Get("security") == "" {
 		q.Set("security", "tls")
 	}
-	if tls := buildTLS(q, false); tls != nil {
+	tls, tlsErr := buildTLS(q, false)
+	if tlsErr != nil {
+		return nil, tlsErr
+	}
+	if tls != nil {
 		out["tls"] = tls
 	}
 	tr, terr := buildTransport(q.Get("type"), q)
@@ -368,7 +408,7 @@ func parseHysteria2(u *url.URL) (map[string]any, error) {
 		tls["alpn"] = []string{"h3"}
 	}
 	if pin := q.Get("pinSHA256"); pin != "" {
-		_ = pin // pinning is not supported yet, keep defaults
+		tls["certificate_public_key_sha256"] = []string{pin}
 	}
 
 	out := map[string]any{
@@ -419,6 +459,9 @@ func parseTUIC(u *url.URL) (map[string]any, error) {
 	}
 	uuid := u.User.Username()
 	password, _ := u.User.Password()
+	if uuid == "" || password == "" {
+		return nil, fmt.Errorf("tuic: missing uuid or password")
+	}
 	host, port, err := splitHostPort(u.Host)
 	if err != nil {
 		return nil, fmt.Errorf("tuic: %w", err)
@@ -434,7 +477,7 @@ func parseTUIC(u *url.URL) (map[string]any, error) {
 	} else {
 		tls["alpn"] = []string{"h3"}
 	}
-	if q.Get("allow_insecure") == "1" || strings.EqualFold(q.Get("disable_sni"), "true") {
+	if q.Get("allow_insecure") == "1" || strings.EqualFold(q.Get("allow_insecure"), "true") {
 		tls["insecure"] = true
 	}
 

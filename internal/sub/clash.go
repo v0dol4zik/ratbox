@@ -2,6 +2,7 @@ package sub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/v0dol4zik/ratbox/internal/model"
 )
+
+var errUnsupportedProxy = errors.New("unsupported proxy")
 
 // Clash YAML subscriptions: many panels serve a `proxies:` list (mihomo/clash
 // format) to clients they do not otherwise recognize. Convert each supported
@@ -49,6 +52,8 @@ type clashProxy struct {
 	} `yaml:"reality-opts"`
 	Congestion   string `yaml:"congestion-controller"`
 	UDPRelayMode string `yaml:"udp-relay-mode"`
+	PinSHA256    string `yaml:"pinSHA256"`
+	PinSHA256Alt string `yaml:"pin-sha256"`
 
 	PluginOpts *clashPluginOpts `yaml:"plugin-opts"`
 }
@@ -72,33 +77,46 @@ type clashGRPCOpts struct {
 
 // ParseClashYAML converts a clash/mihomo subscription into nodes.
 func ParseClashYAML(body string) ([]*model.Node, error) {
+	report, err := ParseClashYAMLReport(body)
+	return report.Nodes, err
+}
+
+// ParseClashYAMLReport distinguishes unsupported entries from malformed
+// supported entries; the latter must not silently replace a good refresh.
+func ParseClashYAMLReport(body string) (ParseReport, error) {
+	var report ParseReport
 	var cfg clashConfig
 	if err := yaml.Unmarshal([]byte(body), &cfg); err != nil {
-		return nil, fmt.Errorf("subscription: invalid clash yaml: %v", err)
+		return report, fmt.Errorf("subscription: invalid clash yaml: %v", err)
 	}
 	if len(cfg.Proxies) == 0 {
-		return nil, fmt.Errorf("subscription: clash yaml contains no proxy entries: %w", errEmptySubscription)
+		return report, fmt.Errorf("subscription: clash yaml contains no proxy entries: %w", errEmptySubscription)
 	}
-	var nodes []*model.Node
 	for _, p := range cfg.Proxies {
 		out, err := p.outbound()
 		if err != nil {
+			if errors.Is(err, errUnsupportedProxy) {
+				report.Skipped++
+			} else {
+				report.Invalid++
+			}
 			continue
 		}
 		data, err := json.Marshal(out)
 		if err != nil {
+			report.Invalid++
 			continue
 		}
 		tag := SafeText(p.Name)
 		if tag == "" {
 			tag = fmt.Sprintf("%s:%d", p.Server, p.Port)
 		}
-		nodes = append(nodes, &model.Node{Tag: tag, Protocol: out["type"].(string), Outbound: data})
+		report.Nodes = append(report.Nodes, &model.Node{Tag: tag, Protocol: out["type"].(string), Outbound: data})
 	}
-	if len(nodes) == 0 {
-		return nil, fmt.Errorf("subscription: clash yaml: 0 of %d proxies supported", len(cfg.Proxies))
+	if len(report.Nodes) == 0 {
+		return report, fmt.Errorf("subscription: clash yaml: 0 of %d proxies supported", len(cfg.Proxies))
 	}
-	return nodes, nil
+	return report, nil
 }
 
 func (p clashProxy) outbound() (map[string]any, error) {
@@ -111,6 +129,9 @@ func (p clashProxy) outbound() (map[string]any, error) {
 	base := map[string]any{"server": p.Server, "server_port": p.Port}
 	switch strings.ToLower(p.Type) {
 	case "ss":
+		if p.Cipher == "" || p.Password == "" {
+			return nil, fmt.Errorf("missing cipher or password")
+		}
 		base["type"], base["method"], base["password"] = "shadowsocks", p.Cipher, p.Password
 		plugin, opts, err := p.shadowsocksPlugin()
 		if err != nil {
@@ -123,6 +144,9 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			}
 		}
 	case "vmess":
+		if p.UUID == "" {
+			return nil, fmt.Errorf("missing uuid")
+		}
 		base["type"], base["uuid"] = "vmess", p.UUID
 		security := p.Cipher
 		if security == "" {
@@ -142,6 +166,9 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			return nil, err
 		}
 	case "vless":
+		if p.UUID == "" {
+			return nil, fmt.Errorf("missing uuid")
+		}
 		base["type"], base["uuid"], base["packet_encoding"] = "vless", p.UUID, "xudp"
 		if p.Flow != "" {
 			base["flow"] = p.Flow
@@ -155,6 +182,9 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			return nil, err
 		}
 	case "trojan":
+		if p.Password == "" {
+			return nil, fmt.Errorf("missing password")
+		}
 		base["type"], base["password"] = "trojan", p.Password
 		tls := map[string]any{"enabled": true, "server_name": p.tlsName()}
 		if p.tlsName() == "" {
@@ -168,6 +198,13 @@ func (p clashProxy) outbound() (map[string]any, error) {
 	case "hysteria2", "hy2":
 		base["type"], base["password"] = "hysteria2", p.Password
 		tls := map[string]any{"enabled": true, "alpn": []string{"h3"}}
+		pin := p.PinSHA256
+		if pin == "" {
+			pin = p.PinSHA256Alt
+		}
+		if pin != "" {
+			tls["certificate_public_key_sha256"] = []string{pin}
+		}
 		if name := p.tlsName(); name != "" {
 			tls["server_name"] = name
 		}
@@ -185,6 +222,9 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			base["down_mbps"] = n
 		}
 	case "tuic":
+		if p.UUID == "" || p.Password == "" {
+			return nil, fmt.Errorf("missing uuid or password")
+		}
 		base["type"], base["uuid"] = "tuic", p.UUID
 		if p.Password != "" {
 			base["password"] = p.Password
@@ -211,7 +251,7 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			base["udp_relay_mode"] = p.UDPRelayMode
 		}
 	default:
-		return nil, fmt.Errorf("unsupported clash proxy type %q", p.Type)
+		return nil, fmt.Errorf("%w: clash proxy type %q", errUnsupportedProxy, p.Type)
 	}
 	return base, nil
 }
@@ -258,6 +298,9 @@ func (p clashProxy) tlsBlock() (map[string]any, error) {
 }
 
 func (p clashProxy) decorateTLS(tls map[string]any) {
+	if p.SkipVerify {
+		tls["insecure"] = true
+	}
 	if alpn := clashStringList(p.ALPN); len(alpn) > 0 {
 		tls["alpn"] = alpn
 	}
@@ -301,7 +344,7 @@ func (p clashProxy) applyTransport(base map[string]any) error {
 		}
 		base["transport"] = tr
 	default:
-		return fmt.Errorf("unsupported clash network %q", p.Network)
+		return fmt.Errorf("%w: clash network %q", errUnsupportedProxy, p.Network)
 	}
 	return nil
 }
@@ -345,7 +388,7 @@ func (p clashProxy) shadowsocksPlugin() (name, opts string, err error) {
 		}
 		return "v2ray-plugin", strings.Join(parts, ";"), nil
 	default:
-		return "", "", fmt.Errorf("unsupported clash plugin %q", p.Plugin)
+		return "", "", fmt.Errorf("%w: clash plugin %q", errUnsupportedProxy, p.Plugin)
 	}
 }
 

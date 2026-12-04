@@ -41,7 +41,7 @@ func TestBuildConfigChecks(t *testing.T) {
 		"vless://0301020304050607-0809101112131415@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.yahoo.com&fp=chrome&pbk=WgRxwG7Nsex8lbLs2p6Tr5Ph0l1gxl4HgAl5i0EcKwo&sid=ab12&spx=%2F&spx=%2F&type=tcp#Reality",
 		"vless://uuid@1.2.3.4:8443?type=ws&security=tls&sni=cd.example.com&host=cd.example.com&path=%2Fws#WS",
 		"vless://uuid@grpc.example.com:443?security=tls&type=grpc&serviceName=GrpcSvc&sni=grpc.example.com#GRPC",
-		"hysteria2://authpass@hy.example.com:36712?sni=hy.example.com&insecure=1&upmbps=100&downmbps=500&obfs=salamander&obfs-password=obpass&mport=20000-30000&hop_interval=500#Hy2",
+		"hysteria2://authpass@hy.example.com:36712?sni=hy.example.com&insecure=1&pinSHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&upmbps=100&downmbps=500&obfs=salamander&obfs-password=obpass&mport=20000-30000&hop_interval=500#Hy2",
 		"hysteria2://authpass@hy2.example.com:443?sni=hy2.example.com#Hy2Plain",
 		"tuic://4684e978-11e3-46cd-be8b-e91c321bc418:pa55word-1@tuic.example.com:8443?congestion_control=bbr&alpn=h3&sni=tuic.example.com#TUIC",
 		"trojan://Pa55word@trojan.example.com:443?security=tls&sni=trojan.example.com&type=tcp#Trojan",

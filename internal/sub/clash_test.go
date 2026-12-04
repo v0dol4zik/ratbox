@@ -58,12 +58,14 @@ proxies:
     password: troypass
     sni: troj.example.test
     client-fingerprint: firefox
+    skip-cert-verify: true
   - name: "HY2"
     type: hysteria2
     server: hy.example.test
     port: 36712
     password: hyauth
     sni: hy.example.test
+    pinSHA256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
     up: "100 Mbps"
     down: 500
     obfs: salamander
@@ -130,10 +132,16 @@ func TestParseClashYAMLFull(t *testing.T) {
 	if tr["password"] != "troypass" || tr["tls"].(map[string]any)["server_name"] != "troj.example.test" {
 		t.Fatalf("trojan: %+v", tr)
 	}
+	if tr["tls"].(map[string]any)["insecure"] != true {
+		t.Fatalf("trojan skip-cert-verify lost: %+v", tr)
+	}
 	hy := byTag["HY2"]
 	if hy["up_mbps"] != float64(100) || hy["down_mbps"] != float64(500) ||
 		hy["obfs"].(map[string]any)["type"] != "salamander" {
 		t.Fatalf("hysteria2: %+v", hy)
+	}
+	if hy["tls"].(map[string]any)["certificate_public_key_sha256"].([]any)[0] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" {
+		t.Fatalf("hysteria2 certificate pin lost: %+v", hy)
 	}
 	tu := byTag["TUIC"]
 	if tu["congestion_control"] != "bbr" || tu["tls"].(map[string]any)["alpn"].([]any)[0] != "h3" {

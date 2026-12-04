@@ -78,6 +78,15 @@ type FetchResult struct {
 	Nodes    []*model.Node
 	Info     *SubscriptionInfo // nil when the service sends no userinfo header
 	Filename string            // content-disposition filename, "" when absent
+	Skipped  int               // intentionally unsupported proxy definitions
+	Invalid  int               // malformed supported definitions
+}
+
+// ParseReport describes an import without hiding partial failures.
+type ParseReport struct {
+	Nodes   []*model.Node
+	Skipped int
+	Invalid int
 }
 
 // Fetch downloads a subscription and parses its contents.
@@ -135,6 +144,10 @@ func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (
 		}
 		if placeholderNodes(res.Nodes) {
 			lastErr = fmt.Errorf("subscription: %s served a placeholder (app-not-supported) node to every client identity", redactURL(subURL))
+			continue
+		}
+		if res.Invalid > 0 {
+			lastErr = fmt.Errorf("subscription: %d proxy definitions failed validation; refusing a partial import", res.Invalid)
 			continue
 		}
 		return res, nil
@@ -255,14 +268,16 @@ func fetchOnce(ctx context.Context, client *http.Client, target, ua, deviceID, a
 	if len(body) > 8<<20 {
 		return nil, fmt.Errorf("subscription: %w", errResponseTooLarge)
 	}
-	nodes, err := ParseSubscriptionBody(string(body))
+	report, err := ParseSubscriptionBodyReport(string(body))
 	if err != nil {
 		return nil, err
 	}
 	return &FetchResult{
-		Nodes:    nodes,
+		Nodes:    report.Nodes,
 		Info:     parseSubscriptionUserInfo(resp.Header.Get("Subscription-Userinfo")),
 		Filename: dispositionFilename(resp.Header.Get("Content-Disposition")),
+		Skipped:  report.Skipped,
+		Invalid:  report.Invalid,
 	}, nil
 }
 
@@ -334,6 +349,15 @@ func dispositionFilenameRaw(h string) string {
 // base64 of them, or a full sing-box config some panels serve to a
 // sing-box User-Agent.
 func ParseSubscriptionBody(body string) ([]*model.Node, error) {
+	report, err := ParseSubscriptionBodyReport(body)
+	return report.Nodes, err
+}
+
+// ParseSubscriptionBodyReport parses a payload and reports unsupported and
+// malformed entries separately. Callers can show the former and reject the
+// latter instead of silently accepting a partial refresh.
+func ParseSubscriptionBodyReport(body string) (ParseReport, error) {
+	var report ParseReport
 	content := strings.TrimSpace(body)
 	// try base64 first (the most common case for raw subscriptions)
 	if decoded, err := base64Decode(content); err == nil {
@@ -341,16 +365,13 @@ func ParseSubscriptionBody(body string) ([]*model.Node, error) {
 			content = d
 		}
 	}
-	if nodes, isConfig, err := parseSingBoxConfig(content); isConfig {
-		return nodes, err
+	if configReport, isConfig, err := parseSingBoxConfig(content); isConfig {
+		return configReport, err
 	}
 	if looksLikeClashYAML(content) {
-		return ParseClashYAML(content)
+		return ParseClashYAMLReport(content)
 	}
-	var (
-		nodes []*model.Node
-		errs  int
-	)
+	errs := 0
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		if !isSupportedLink(line) {
@@ -359,41 +380,42 @@ func ParseSubscriptionBody(body string) ([]*model.Node, error) {
 		node, err := ParseLink(line)
 		if err != nil {
 			errs++
+			report.Invalid++
 			continue
 		}
-		nodes = append(nodes, node)
+		report.Nodes = append(report.Nodes, node)
 	}
-	if len(nodes) == 0 && errs > 0 {
-		return nil, fmt.Errorf("subscription: %d links failed to parse", errs)
+	if len(report.Nodes) == 0 && errs > 0 {
+		return report, fmt.Errorf("subscription: %d links failed to parse", errs)
 	}
-	if len(nodes) == 0 {
+	if len(report.Nodes) == 0 {
 		if content == "" {
-			return nil, fmt.Errorf("subscription: empty response: %w", errEmptySubscription)
+			return report, fmt.Errorf("subscription: empty response: %w", errEmptySubscription)
 		}
-		return nil, fmt.Errorf("subscription: %s", bodyFormatHint(content))
+		return report, fmt.Errorf("subscription: %s", bodyFormatHint(content))
 	}
-	return nodes, nil
+	return report, nil
 }
 
 // parseSingBoxConfig extracts proxy outbounds from a full sing-box config
 // JSON. Panels of the Marzban kind serve exactly this to a sing-box client
 // identity, so it must become nodes instead of a parse failure. The second
 // return reports whether the body was a config at all.
-func parseSingBoxConfig(content string) ([]*model.Node, bool, error) {
+func parseSingBoxConfig(content string) (ParseReport, bool, error) {
+	var report ParseReport
 	if !isSingBoxConfigText(content) {
-		return nil, false, nil
+		return report, false, nil
 	}
 	var cfg struct {
 		Outbounds []json.RawMessage `json:"outbounds"`
 	}
 	if err := json.Unmarshal([]byte(content), &cfg); err != nil {
-		return nil, true, fmt.Errorf("subscription: invalid sing-box config: %v", err)
+		return report, true, fmt.Errorf("subscription: invalid sing-box config: %v", err)
 	}
 	nonProxy := map[string]bool{"selector": true, "urltest": true, "direct": true, "block": true, "dns": true}
 	// sing-box supports a fixed transport set; panels occasionally mix in
 	// xray-only transports (xhttp) that make the core reject the whole config.
 	supportedTransport := map[string]bool{"http": true, "ws": true, "grpc": true, "quic": true, "httpupgrade": true}
-	var nodes []*model.Node
 	for _, raw := range cfg.Outbounds {
 		var o struct {
 			Type      string `json:"type"`
@@ -402,18 +424,30 @@ func parseSingBoxConfig(content string) ([]*model.Node, bool, error) {
 				Type string `json:"type"`
 			} `json:"transport"`
 		}
-		if err := json.Unmarshal(raw, &o); err != nil || o.Tag == "" || nonProxy[o.Type] {
+		if err := json.Unmarshal(raw, &o); err != nil {
+			report.Invalid++
+			continue
+		}
+		if nonProxy[o.Type] {
+			continue
+		}
+		if o.Type == "" || o.Tag == "" {
+			report.Invalid++
 			continue
 		}
 		if o.Transport != nil && !supportedTransport[o.Transport.Type] {
+			report.Skipped++
 			continue
 		}
-		nodes = append(nodes, &model.Node{Tag: SafeText(o.Tag), Protocol: o.Type, Outbound: raw})
+		report.Nodes = append(report.Nodes, &model.Node{Tag: SafeText(o.Tag), Protocol: o.Type, Outbound: raw})
 	}
-	if len(nodes) == 0 {
-		return nil, true, fmt.Errorf("subscription: sing-box config contains no proxy outbounds: %w", errEmptySubscription)
+	if len(report.Nodes) == 0 {
+		if report.Skipped > 0 || report.Invalid > 0 {
+			return report, true, fmt.Errorf("subscription: no usable proxy outbounds (%d unsupported, %d invalid)", report.Skipped, report.Invalid)
+		}
+		return report, true, fmt.Errorf("subscription: sing-box config contains no proxy outbounds: %w", errEmptySubscription)
 	}
-	return nodes, true, nil
+	return report, true, nil
 }
 
 func isSingBoxConfigText(s string) bool {
