@@ -5,6 +5,22 @@ here in the same commit.
 
 ## Unreleased
 
+### Private, bounded subscription fetches
+
+- [x] all User-Agent fallbacks share one overall deadline and one cloned
+        transport; idle connections close, direct fetches ignore proxy env,
+        oversized responses fail instead of importing truncated data, and
+        escaped Basic Auth credentials are decoded correctly
+- [x] X-HWID is scoped per subscription with operation-scoped retries and a
+        legacy migration that does not rotate existing ids. Stale fetch
+        responses are ignored and automatic refresh survives HWID retry
+- [x] subscription URLs are shown as `host/…`; errors remove reflected
+        path/query/userinfo secrets, and imported names, legacy stores,
+        statuses and logs are stripped of terminal control sequences
+- [x] regressions cover overall timeout, oversized bodies, escaped auth,
+        path-token redaction, ANSI/OSC input, stale fetches and independent
+        device-id binding for new and existing subscriptions
+
 ### Isolated core operations
 
 - [x] start/stop/restart transactions are serialized and carry operation ids;

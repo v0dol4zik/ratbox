@@ -6,9 +6,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -25,6 +27,99 @@ func newStateTestApp(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	return New(st, process.NewManager(process.Config{DataDir: t.TempDir()}))
+}
+
+func TestStaleFetchResultIsIgnored(t *testing.T) {
+	a := newStateTestApp(t)
+	sub := a.store.AddSubscription("test", "https://example.test", []*model.Node{{Tag: "old"}})
+	a.fetchOps[sub.ID] = 2
+	a.Update(subFetchedMsg{subID: sub.ID, scope: sub.ID, op: 1, nodes: []*model.Node{{Tag: "new"}}})
+	if len(a.store.Nodes) != 1 || a.store.Nodes[0].Tag != "old" {
+		t.Fatal("stale fetch replaced current nodes")
+	}
+}
+
+func TestLegacyDeviceIDIsNotSentWithoutDemand(t *testing.T) {
+	var deviceID atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deviceID.Store(r.Header.Get("X-HWID"))
+		_, _ = w.Write([]byte("vless://uuid@1.2.3.4:443?type=tcp&security=tls#Node"))
+	}))
+	defer srv.Close()
+	a := newStateTestApp(t)
+	a.store.AddSubscription("test", srv.URL, nil)
+	a.store.DeviceID = "legacy-id"
+	msg := a.updateSubCmd()().(subFetchedMsg)
+	if got := deviceID.Load(); got != "" {
+		t.Fatalf("legacy device id leaked without demand: %v", got)
+	}
+	a.Update(msg)
+	if a.store.Subs[0].DeviceID != "" {
+		t.Fatal("successful ordinary fetch unexpectedly bound a device id")
+	}
+}
+
+func TestDeviceIDRetryScopesMigrationAndPreservesAuto(t *testing.T) {
+	for _, add := range []bool{false, true} {
+		t.Run(map[bool]string{false: "existing", true: "new"}[add], func(t *testing.T) {
+			var deviceID atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				deviceID.Store(r.Header.Get("X-HWID"))
+				_, _ = w.Write([]byte("vless://uuid@1.2.3.4:443?type=tcp&security=tls#Node"))
+			}))
+			defer srv.Close()
+			a := newStateTestApp(t)
+			a.store.DeviceID = "legacy-id"
+			subID := ""
+			if !add {
+				subID = a.store.AddSubscription("test", srv.URL, nil).ID
+			}
+			_, cmd := a.Update(subFetchedMsg{add: add, subID: subID, url: srv.URL, hwid: true, auto: true})
+			if cmd == nil {
+				t.Fatal("device-id demand did not schedule a retry")
+			}
+			msg := cmd().(subFetchedMsg)
+			if !msg.auto || !msg.hwidRetried {
+				t.Fatal("retry lost automatic refresh or retry state")
+			}
+			if !add && msg.deviceID != "legacy-id" {
+				t.Fatalf("legacy id was rotated: %q", msg.deviceID)
+			}
+			if add && (msg.deviceID == "" || msg.deviceID == "legacy-id") {
+				t.Fatalf("new subscription did not get an independent id: %q", msg.deviceID)
+			}
+			if got := deviceID.Load(); got != msg.deviceID {
+				t.Fatalf("request id = %v, message id = %q", got, msg.deviceID)
+			}
+			a.Update(msg)
+			if add {
+				if len(a.store.Subs) != 1 || a.store.Subs[0].DeviceID != msg.deviceID {
+					t.Fatal("new subscription device id was not persisted")
+				}
+			} else if a.store.Sub(subID).DeviceID != msg.deviceID {
+				t.Fatal("existing subscription device id was not persisted")
+			}
+		})
+	}
+}
+
+func TestSubscriptionRenderRedactsURLAndControls(t *testing.T) {
+	a := newStateTestApp(t)
+	a.width = 80
+	a.store.Subs = []*store.Subscription{{Name: "safe\x1b]0;title\a", URL: "https://example.test/token/abcd?secret=xyz"}}
+	out := a.renderSubs(10)
+	if strings.Contains(out, "abcd") || strings.Contains(out, "xyz") || strings.Contains(out, "\x1b]") || strings.Contains(out, "\a") {
+		t.Fatalf("unsafe subscription rendering %q", out)
+	}
+	if !strings.Contains(out, "example.test") {
+		t.Fatal("subscription host was hidden")
+	}
+}
+
+func TestErrShortKeepsUTF8(t *testing.T) {
+	if got := errShort(errors.New(strings.Repeat("я", 100))); !utf8.ValidString(got) {
+		t.Fatalf("invalid UTF-8 in %q", got)
+	}
 }
 
 func TestCoreStateFailureReconcilesManager(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/v0dol4zik/ratbox/internal/core/process"
 	"github.com/v0dol4zik/ratbox/internal/store"
+	"github.com/v0dol4zik/ratbox/internal/textutil"
 )
 
 func (a *App) View() string {
@@ -54,6 +55,7 @@ func (a *App) renderHeader() string {
 	} else if n := a.store.Node(a.store.ActiveNodeID); n != nil {
 		active = n.Tag
 	}
+	active = textutil.Safe(active)
 	parts := []string{
 		titleStyle.Render("ratbox"),
 		stateStyle.Render(coreState),
@@ -184,7 +186,7 @@ func (a *App) renderNodes(height int) string {
 		n := a.store.Nodes[i]
 		name := cleanTag(n.Tag)
 		if len(a.store.Subs) > 1 && n.SubID != "" {
-			name = a.store.SubName(n.SubID) + "/" + n.Tag
+			name = cleanTag(a.store.SubName(n.SubID) + "/" + n.Tag)
 		}
 		lat, latSt := "    —", dimStyle
 		if _, sweeping := a.testing[n.Tag]; sweeping {
@@ -224,7 +226,7 @@ func (a *App) renderNodes(height int) string {
 			row := marker + " " +
 				padRight(normalStyle.Render(TruncateVisible(name, nameW-2)), nameW) +
 				" " + padRight(n.Type(), protoW) +
-				" " + padRight(n.Addr(), addrW) +
+				" " + padRight(textutil.Safe(n.Addr()), addrW) +
 				" " + latSt.Render(lat)
 			lines = append(lines, row)
 			continue
@@ -265,7 +267,7 @@ func (a *App) renderNodes(height int) string {
 		row := cell(marker, 1, nameStyle) +
 			cell(TruncateVisible(name, nameW-2), nameW, nameStyle) +
 			cell(n.Type(), protoW, barStyle) +
-			cell(n.Addr(), addrW, barStyle) +
+			cell(textutil.Safe(n.Addr()), addrW, barStyle) +
 			latStyle.Render(lat)
 		if gap := a.width - lipgloss.Width(row); gap > 0 {
 			row += barStyle.Render(strings.Repeat(" ", gap))
@@ -301,12 +303,12 @@ func (a *App) renderSubs(height int) string {
 			}
 		}
 		row := fmt.Sprintf("%s %s  %s nodes", marker,
-			style.Render(TruncateVisible(s.Name, 24)),
+			style.Render(TruncateVisible(textutil.Safe(s.Name), 24)),
 			dimStyle.Render(fmt.Sprintf("%d", count)))
 		if meta := subMetaView(s); meta != "" {
 			row += "  " + meta
 		}
-		row += "\n   " + dimStyle.Render(TruncateVisible(s.URL, maxInt(a.width-6, 10)))
+		row += "\n   " + dimStyle.Render(TruncateVisible(textutil.RedactURL(s.URL), maxInt(a.width-6, 10)))
 		lines = append(lines, row)
 		if len(lines) >= maxEntries {
 			break
@@ -381,6 +383,7 @@ func (a *App) renderLogs(height int) string {
 	}
 	var b strings.Builder
 	for i, l := range lines[off:end] {
+		l = textutil.Safe(l)
 		if i > 0 {
 			b.WriteString("\n ")
 		}
@@ -422,9 +425,9 @@ func (a *App) renderFooter() string {
 	var status string
 	if a.status != "" {
 		if a.statusErr {
-			status = errStyle.Render(" ! ") + errStyle.Render(a.status)
+			status = errStyle.Render(" ! ") + errStyle.Render(textutil.Safe(a.status))
 		} else {
-			status = okStyle.Render(" ✓ ") + a.status
+			status = okStyle.Render(" ✓ ") + textutil.Safe(a.status)
 		}
 		// the spinner marks in-flight work so a long sweep does not look frozen
 		if len(a.testing) > 0 || a.tempActive {
@@ -439,6 +442,7 @@ func (a *App) renderFooter() string {
 // some terminals count as printable cells, breaking column alignment entirely
 // (e.g. "⚡️" renders as ⚡ + a stray box that eats the rest of the row).
 func cleanTag(s string) string {
+	s = textutil.Safe(s)
 	s = strings.ReplaceAll(s, "\ufe0f", "")
 	s = strings.ReplaceAll(s, "\u200d", "")
 	return s

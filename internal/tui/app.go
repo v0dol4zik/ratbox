@@ -18,6 +18,7 @@ import (
 	"github.com/v0dol4zik/ratbox/internal/model"
 	"github.com/v0dol4zik/ratbox/internal/store"
 	"github.com/v0dol4zik/ratbox/internal/sub"
+	"github.com/v0dol4zik/ratbox/internal/textutil"
 )
 
 const (
@@ -66,9 +67,8 @@ type App struct {
 	trafficAt    time.Time
 	trafficEpoch uint64 // discard ticks from a previous core/session
 
-	// needDeviceID tracks retry attempts against device-id demands so a
-	// rejecting service cannot ping-pong forever.
-	hwidAttempts int
+	fetchSeq uint64
+	fetchOps map[string]uint64
 
 	status    string
 	statusErr bool
@@ -88,11 +88,12 @@ type App struct {
 
 func New(st *store.Store, mgr *process.Manager) *App {
 	return &App{
-		store:   st,
-		mgr:     mgr,
-		latency: make(map[string]int),
-		dSem:    make(chan struct{}, 5),
-		testing: make(map[string]bool),
+		store:    st,
+		mgr:      mgr,
+		latency:  make(map[string]int),
+		dSem:     make(chan struct{}, 5),
+		testing:  make(map[string]bool),
+		fetchOps: make(map[string]uint64),
 	}
 }
 
@@ -118,17 +119,21 @@ type delayMsg struct {
 // subFetchedMsg carries fetched subscription nodes; all store mutations
 // happen in Update, never in the Cmd goroutine (data races otherwise).
 type subFetchedMsg struct {
-	add    bool   // add as a new subscription vs update an existing one
-	subID  string // update target
-	name   string // add: parsed name
-	url    string // add: subscription url
-	nodes  []*model.Node
-	info   *sub.SubscriptionInfo
-	fname  string // content-disposition filename
-	err    error
-	reason string // error context to show in the status
-	hwid   bool   // the service demands a device id; Update retries with one
-	auto   bool   // silent auto-refresh (no restart when nothing changed)
+	add         bool   // add as a new subscription vs update an existing one
+	subID       string // update target
+	name        string // add: parsed name
+	url         string // add: subscription url
+	nodes       []*model.Node
+	info        *sub.SubscriptionInfo
+	fname       string // content-disposition filename
+	err         error
+	reason      string // error context to show in the status
+	hwid        bool   // the service demands a device id; Update retries with one
+	auto        bool   // silent auto-refresh (no restart when nothing changed)
+	op          uint64
+	scope       string
+	deviceID    string
+	hwidRetried bool
 }
 
 // linkParsedMsg carries a single parsed share link node.
@@ -236,21 +241,18 @@ func (a *App) autoUpdateSubsCmd() tea.Cmd {
 	if !stale {
 		return nil
 	}
-	deviceID := a.store.DeviceID
 	return func() tea.Msg {
 		// Re-evaluate staleness per subscription inside the goroutine: the
 		// store may change while the fetch is in flight; mutations still
 		// happen only in Update.
-		return autoSubsTickMsg{deviceID: deviceID}
+		return autoSubsTickMsg{}
 	}
 }
 
 // autoSubsTickMsg asks Update to refresh every stale subscription through
 // the normal subFetchCmd flow (one goroutine per subscription, throttled by
 // the same machinery as manual updates).
-type autoSubsTickMsg struct {
-	deviceID string
-}
+type autoSubsTickMsg struct{}
 
 func (a *App) nextCoreOperation() uint64 {
 	a.coreSeq++
@@ -540,15 +542,12 @@ func (a *App) editSetting(idx int) tea.Cmd {
 // errShort strips the node tag prefix the clash client prepends and the
 // url noise, leaving the actionable part of the error.
 func errShort(err error) string {
-	msg := err.Error()
+	msg := textutil.Safe(err.Error())
 	if i := strings.LastIndex(msg, ": "); i >= 0 {
 		msg = msg[i+2:]
 	}
 	msg = strings.ReplaceAll(msg, "\n", " ")
-	if len(msg) > 90 {
-		msg = msg[:87] + "…"
-	}
-	return msg
+	return TruncateVisible(msg, 90)
 }
 
 // normKey lower-cases a single ASCII letter so hotkeys survive Caps Lock
@@ -827,45 +826,59 @@ func (a *App) subFetchCmd(raw string, add bool, subID, reason string) tea.Cmd {
 }
 
 func (a *App) subFetchCmdOpt(raw string, add bool, subID, reason string, auto bool) tea.Cmd {
-	deviceID := a.store.DeviceID
+	deviceID := ""
+	if !add {
+		if sub := a.store.Sub(subID); sub != nil {
+			deviceID = sub.DeviceID
+		}
+	}
+	return a.subFetchCmdWithID(raw, add, subID, reason, auto, deviceID, false)
+}
+
+func (a *App) subFetchCmdWithID(raw string, add bool, subID, reason string, auto bool, deviceID string, retried bool) tea.Cmd {
+	name, subURL := parseSubInput(raw)
+	if subURL == "" {
+		return func() tea.Msg {
+			return opDoneMsg{text: "invalid url", err: errors.New("expected a subscription url")}
+		}
+	}
+	scope := "add:" + subURL
+	if !add {
+		scope = subID
+	}
+	a.fetchSeq++
+	op := a.fetchSeq
+	if a.fetchOps == nil {
+		a.fetchOps = make(map[string]uint64)
+	}
+	a.fetchOps[scope] = op
+	proxyURL := a.serviceProxy()
 	return func() tea.Msg {
-		name, subURL := parseSubInput(raw)
-		if subURL == "" {
-			return opDoneMsg{text: "invalid url", err: fmt.Errorf("%q", raw)}
-		}
-		res, err := sub.FetchSub(subURL, 15*time.Second, a.serviceProxy(), deviceID)
-		var (
-			nodes []*model.Node
-			info  *sub.SubscriptionInfo
-			fname string
-		)
+		res, err := sub.FetchSub(subURL, 15*time.Second, proxyURL, deviceID)
+		msg := subFetchedMsg{add: add, subID: subID, reason: reason, name: name, url: subURL,
+			auto: auto, op: op, scope: scope, deviceID: deviceID, hwidRetried: retried}
 		if res != nil {
-			nodes, info, fname = res.Nodes, res.Info, res.Filename
+			msg.nodes, msg.info, msg.fname = res.Nodes, res.Info, res.Filename
 		}
+		msg.err = err
 		if errors.Is(err, sub.ErrDeviceIDRequired) {
-			return subFetchedMsg{add: add, subID: subID, err: err, reason: reason, name: name, url: subURL, hwid: true, auto: auto}
+			msg.hwid = true
+			return msg
 		}
-		if err != nil {
-			return subFetchedMsg{add: add, subID: subID, err: err, reason: reason, name: name, url: subURL, auto: auto}
-		}
-		if len(nodes) == 0 && !add {
+		if err == nil && len(msg.nodes) == 0 && !add {
 			// an update that yields nothing must not wipe the current nodes
-			return subFetchedMsg{add: add, subID: subID, reason: reason, auto: auto,
-				err: fmt.Errorf("subscription returned 0 nodes — keeping the current set")}
+			msg.err = errors.New("subscription returned 0 nodes — keeping the current set")
 		}
-		return subFetchedMsg{add: add, subID: subID, nodes: nodes, info: info, fname: fname,
-			reason: reason, name: name, url: subURL, auto: auto}
+		return msg
 	}
 }
 
 // linkParseCmd parses a pasted share link in the background.
 func (a *App) linkParseCmd(raw string) tea.Cmd {
+	if isHTTPURL(raw) {
+		return a.subFetchCmd(raw, true, "", "")
+	}
 	return func() tea.Msg {
-		// a subscription url pasted into the node field -> subscription
-		if isHTTPURL(raw) {
-			cmd := a.subFetchCmd(raw, true, "", "")
-			return cmd()
-		}
 		node, err := sub.ParseLink(raw)
 		if err != nil {
 			return opDoneMsg{text: "invalid link", err: err}
@@ -1177,15 +1190,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(cmds...)
 
 	case subFetchedMsg:
-		if m.hwid && a.hwidAttempts < 2 {
-			// The service demands a device id: generate a persistent one
-			// and retry the same request. Bounded so a rejecting service
-			// cannot loop forever.
-			a.hwidAttempts++
-			if _, err := a.store.EnsureDeviceID(); err != nil {
-				a.status, a.statusErr = "device id: "+err.Error(), true
-				return a, nil
-			}
+		if m.op != 0 && a.fetchOps[m.scope] != m.op {
+			return a, nil
+		}
+		if m.hwid && !m.hwidRetried && m.deviceID == "" {
 			raw := m.url
 			if !m.add {
 				if s := a.store.Sub(m.subID); s != nil {
@@ -1196,8 +1204,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.status, a.statusErr = "subscription: device id required, retry failed", true
 				return a, nil
 			}
-			a.status = "device id generated — retrying…"
-			return a, a.subFetchCmd(raw, m.add, m.subID, m.reason)
+			deviceID := store.NewID()
+			if !m.add && a.store.DeviceID != "" {
+				// Migrate the legacy global id without rotating it. New
+				// subscriptions always get an independent scoped id.
+				deviceID = a.store.DeviceID
+			}
+			a.status = "device id required — retrying…"
+			return a, a.subFetchCmdWithID(raw, m.add, m.subID, m.reason, m.auto, deviceID, true)
+		}
+		if m.op != 0 {
+			delete(a.fetchOps, m.scope)
 		}
 		if m.err != nil {
 			pre := m.reason
@@ -1207,7 +1224,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.status, a.statusErr = pre+errShort(m.err), true
 			return a, nil
 		}
-		a.hwidAttempts = 0
 		if m.add {
 			name := m.name
 			if name == "" {
@@ -1215,6 +1231,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			a.cancelTestSweep()
 			subObj := a.store.AddSubscription(name, m.url, m.nodes)
+			subObj.DeviceID = m.deviceID
 			up, down, tot, exp := subInfoFields(m.info)
 			a.store.UpdateSubMeta(subObj.ID, up, down, tot, exp, time.Now().Unix())
 			if err := a.store.Save(); err != nil {
@@ -1231,6 +1248,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if subObj == nil {
 			a.status, a.statusErr = "subscription vanished", true
 			return a, nil
+		}
+		if m.deviceID != "" {
+			subObj.DeviceID = m.deviceID
 		}
 		up, down, tot, exp := subInfoFields(m.info)
 		a.store.UpdateSubMeta(m.subID, up, down, tot, exp, time.Now().Unix())

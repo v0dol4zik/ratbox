@@ -134,6 +134,66 @@ func TestFetchBasicAuthFromUserinfo(t *testing.T) {
 	}
 }
 
+func TestFetchBasicAuthDecodesUserinfo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "token" || pass != "p@ss" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(fetchRealLink))
+	}))
+	defer srv.Close()
+	withCreds := strings.Replace(srv.URL, "http://", "http://token:p%40ss@", 1)
+	if _, err := Fetch(withCreds, time.Second, "", ""); err != nil {
+		t.Fatalf("escaped basic auth: %v", err)
+	}
+}
+
+func TestFetchUsesOneOverallDeadlineAndRedactsErrors(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	target := srv.URL + "/token/abcd?secret=xyz"
+	started := time.Now()
+	_, err := Fetch(target, 80*time.Millisecond, "", "")
+	if err == nil {
+		t.Fatal("hanging subscription succeeded")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("overall deadline took %s", elapsed)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("deadline allowed %d fallback requests", requests.Load())
+	}
+	if strings.Contains(err.Error(), "abcd") || strings.Contains(err.Error(), "xyz") {
+		t.Fatalf("error leaked subscription secrets: %v", err)
+	}
+}
+
+func TestFetchRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fetchRealLink + "\n" + strings.Repeat(" ", 8<<20)))
+	}))
+	defer srv.Close()
+	if _, err := Fetch(srv.URL, 10*time.Second, "", ""); err == nil || !strings.Contains(err.Error(), "exceeds 8 MiB") {
+		t.Fatalf("oversized response was not rejected: %v", err)
+	}
+}
+
+func TestSafeTextRemovesTerminalControls(t *testing.T) {
+	got := SafeText("ok\x1b]0;title\a\nnext\u200d")
+	if strings.ContainsAny(got, "\x1b\a\n\r\t") || strings.Contains(got, "\u200d") {
+		t.Fatalf("unsafe terminal text %q", got)
+	}
+	if !strings.Contains(got, "ok") || !strings.Contains(got, "next") {
+		t.Fatalf("printable content lost %q", got)
+	}
+}
+
 func TestParseSubscriptionUserInfo(t *testing.T) {
 	info := parseSubscriptionUserInfo("upload=1111; download=2222; total=3333; expire=1700000000")
 	if info == nil || info.Upload != 1111 || info.Download != 2222 || info.Total != 3333 || info.Expire != 1700000000 {
@@ -239,7 +299,7 @@ func TestFetchSurfacesPlainTextRefusals(t *testing.T) {
 
 func TestFetchRedactsQueryTokens(t *testing.T) {
 	redacted := redactURL("https://sub.example.test/token/abcd?secret=xyz")
-	if strings.Contains(redacted, "secret=xyz") {
+	if strings.Contains(redacted, "secret=xyz") || strings.Contains(redacted, "abcd") || strings.Contains(redacted, "token") {
 		t.Fatalf("token leaked: %s", redacted)
 	}
 	if !strings.HasPrefix(redacted, "sub.example.test") {

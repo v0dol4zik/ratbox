@@ -11,12 +11,15 @@ import (
 	"sync"
 
 	"github.com/v0dol4zik/ratbox/internal/model"
+	"github.com/v0dol4zik/ratbox/internal/textutil"
 )
 
 type Subscription struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	URL  string `json:"url"`
+	// DeviceID is sent only to this subscription after it demands X-HWID.
+	DeviceID string `json:"device_id,omitempty"`
 	// Provider-side state from the subscription-userinfo header (0 = unknown).
 	LastUpdateUnix int64 `json:"last_update,omitempty"`
 	UploadTotal    int64 `json:"upload_total,omitempty"`
@@ -47,9 +50,8 @@ type Store struct {
 	RoutingProfile int    `json:"routing_profile"` // 0=global, 1=RU bypass
 	CoreBinary     string `json:"core_binary"`     // optional path to sing-box binary
 	AutoStart      bool   `json:"autostart"`
-	// DeviceID is sent to subscriptions that demand X-HWID: a random-but-stable
-	// identifier, not tied to real hardware, persisted so device-limited
-	// services do not see a new device on every launch.
+	// DeviceID is the legacy global identifier. New requests use the scoped
+	// Subscription.DeviceID; this value is only a migration fallback.
 	DeviceID string `json:"device_id,omitempty"`
 
 	Subs         []*Subscription `json:"subs"`
@@ -111,6 +113,11 @@ func Load(path string) (*Store, error) {
 	if s.Version == 0 {
 		s.Version = currentVersion
 	}
+	for _, sub := range s.Subs {
+		if sub != nil {
+			sub.Name = textutil.Safe(sub.Name)
+		}
+	}
 	s.repairNodeIDs()
 	s.repairNodeTags()
 	return s, nil
@@ -155,7 +162,7 @@ func (s *Store) EnsureDeviceID() (string, error) {
 
 // AddSubscription adds a new subscription and its nodes.
 func (s *Store) AddSubscription(name, subURL string, nodes []*model.Node) *Subscription {
-	sub := &Subscription{ID: NewID(), Name: name, URL: subURL}
+	sub := &Subscription{ID: NewID(), Name: textutil.Safe(name), URL: subURL}
 	if sub.Name == "" {
 		sub.Name = "sub-" + sub.ID[:6]
 	}
@@ -237,7 +244,7 @@ func (s *Store) ClearSubscription(id string) {
 // RenameSubscription renames a subscription (display only).
 func (s *Store) RenameSubscription(id, name string) {
 	if sub := s.Sub(id); sub != nil {
-		sub.Name = name
+		sub.Name = textutil.Safe(name)
 	}
 }
 
@@ -334,6 +341,9 @@ func (s *Store) UniqueTag(tag string) string {
 func (s *Store) repairNodeTags() {
 	seen := reservedNodeTags()
 	for _, n := range s.Nodes {
+		if n == nil {
+			continue
+		}
 		n.Tag = uniqueNodeTag(n.Tag, seen)
 	}
 }
@@ -360,6 +370,7 @@ func reservedNodeTags() map[string]bool {
 }
 
 func uniqueNodeTag(tag string, seen map[string]bool) string {
+	tag = textutil.Safe(tag)
 	if tag == "" {
 		tag = "node"
 	}

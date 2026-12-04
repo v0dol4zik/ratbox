@@ -89,7 +89,7 @@ func ParseClashYAML(body string) ([]*model.Node, error) {
 		if err != nil {
 			continue
 		}
-		tag := p.Name
+		tag := SafeText(p.Name)
 		if tag == "" {
 			tag = fmt.Sprintf("%s:%d", p.Server, p.Port)
 		}

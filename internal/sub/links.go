@@ -49,7 +49,7 @@ func ParseLink(raw string) (*model.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	tag := decodeFragment(u.Fragment)
+	tag := SafeText(decodeFragment(u.Fragment))
 	if tag == "" {
 		tag = fmt.Sprintf("%v:%v", outbound["server"], outbound["server_port"])
 	}

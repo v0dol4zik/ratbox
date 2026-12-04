@@ -1,6 +1,7 @@
 package sub
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/v0dol4zik/ratbox/internal/model"
+	"github.com/v0dol4zik/ratbox/internal/textutil"
 )
 
 // errEmptySubscription marks an authoritative "allowed but nothing to serve"
@@ -21,6 +23,7 @@ import (
 // were zero nodes. Retrying with another client identity cannot help, so the
 // fetch loop stops and reports it.
 var errEmptySubscription = errors.New("empty subscription")
+var errResponseTooLarge = errors.New("response exceeds 8 MiB")
 
 // AppVersion is set by the binary so the User-Agent reflects the real build
 // instead of a stale hardcoded string.
@@ -94,13 +97,26 @@ func Fetch(subURL string, timeout time.Duration, proxyURL, deviceID string) ([]*
 // FetchSub is Fetch with the subscription metadata attached.
 func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (*FetchResult, error) {
 	subURL = strings.TrimSpace(subURL)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	transport.Proxy = nil
+	if proxyURL != "" {
+		pu, err := url.Parse(proxyURL)
+		if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https") {
+			return nil, fmt.Errorf("subscription: invalid service proxy")
+		}
+		transport.Proxy = http.ProxyURL(pu)
+	}
+	client := &http.Client{Transport: transport}
 	// Credentials in the url userinfo (https://user:pass@host/…) move to the
 	// Authorization header — the FlClash pattern; the request url keeps no
 	// userinfo so it never leaks into logs or errors.
 	target, authHeader := splitSubCredentials(subURL)
 	var lastErr error
 	for _, ua := range clientUserAgents() {
-		res, err := fetchOnce(target, timeout, proxyURL, ua, deviceID, authHeader)
+		res, err := fetchOnce(ctx, client, target, ua, deviceID, authHeader)
 		if errors.Is(err, ErrDeviceIDRequired) {
 			return nil, fmt.Errorf("subscription: %w", ErrDeviceIDRequired)
 		}
@@ -108,7 +124,13 @@ func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (
 			if errors.Is(err, errEmptySubscription) {
 				return nil, fmt.Errorf("subscription: the service accepted the request but served no nodes; check the subscription status on the provider's site")
 			}
-			lastErr = err
+			if errors.Is(err, errResponseTooLarge) {
+				return nil, err
+			}
+			lastErr = safeSubscriptionError(err, subURL)
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		if placeholderNodes(res.Nodes) {
@@ -130,28 +152,75 @@ func splitSubCredentials(raw string) (target, authHeader string) {
 	if err != nil || u.User == nil {
 		return raw, ""
 	}
-	authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.String()))
+	credentials := u.User.Username()
+	if password, ok := u.User.Password(); ok {
+		credentials += ":" + password
+	}
+	authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
 	u.User = nil
 	return u.String(), authHeader
 }
 
-// redactURL keeps the host but drops query strings, which often carry tokens.
+// redactURL is kept small for package-local callers and tests.
 func redactURL(raw string) string {
-	if u, err := url.Parse(raw); err == nil && u.Host != "" {
-		return u.Host + u.Path
-	}
-	return raw
+	return RedactURL(raw)
 }
 
-func fetchOnce(target string, timeout time.Duration, proxyURL, ua, deviceID, authHeader string) (*FetchResult, error) {
-	transport := &http.Transport{}
-	if proxyURL != "" {
-		if pu, err := url.Parse(proxyURL); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
+// RedactURL keeps only the host. Paths, queries, fragments and userinfo can
+// all contain subscription credentials.
+func RedactURL(raw string) string {
+	return textutil.RedactURL(raw)
+}
+
+// SafeText removes terminal control and formatting characters from untrusted
+// provider data. Newlines become spaces so status/log rows stay single-line.
+func SafeText(text string) string {
+	return textutil.Safe(text)
+}
+
+func safeSubscriptionError(err error, rawURL string) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	if u, parseErr := url.Parse(rawURL); parseErr == nil {
+		text = strings.ReplaceAll(text, rawURL, RedactURL(rawURL))
+		if u.User != nil {
+			if userinfo := u.User.String(); userinfo != "" {
+				text = strings.ReplaceAll(text, userinfo, "[redacted]")
+			}
+			if username := u.User.Username(); username != "" {
+				text = strings.ReplaceAll(text, username, "[redacted]")
+			}
+			if password, ok := u.User.Password(); ok {
+				if password != "" {
+					text = strings.ReplaceAll(text, password, "[redacted]")
+				}
+			}
+		}
+		for _, secret := range []string{u.Path, u.RawQuery, u.RequestURI()} {
+			if len(secret) > 1 {
+				text = strings.ReplaceAll(text, secret, "[redacted]")
+			}
+		}
+		for _, values := range u.Query() {
+			for _, secret := range values {
+				if len(secret) >= 4 {
+					text = strings.ReplaceAll(text, secret, "[redacted]")
+				}
+			}
+		}
+		for _, secret := range strings.Split(u.Path, "/") {
+			if len(secret) >= 4 {
+				text = strings.ReplaceAll(text, secret, "[redacted]")
+			}
 		}
 	}
-	client := &http.Client{Timeout: timeout, Transport: transport}
-	req, err := http.NewRequest(http.MethodGet, target, nil)
+	return errors.New(SafeText(text))
+}
+
+func fetchOnce(ctx context.Context, client *http.Client, target, ua, deviceID, authHeader string) (*FetchResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -179,9 +248,12 @@ func fetchOnce(target string, timeout time.Duration, proxyURL, ua, deviceID, aut
 		}
 		return nil, fmt.Errorf("subscription: http %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > 8<<20 {
+		return nil, fmt.Errorf("subscription: %w", errResponseTooLarge)
 	}
 	nodes, err := ParseSubscriptionBody(string(body))
 	if err != nil {
@@ -232,6 +304,10 @@ func parseSubscriptionUserInfo(h string) *SubscriptionInfo {
 // dispositionFilename extracts a usable name from a content-disposition
 // header ("attachment; filename=\"name\"" or filename*=UTF-8”name).
 func dispositionFilename(h string) string {
+	return SafeText(dispositionFilenameRaw(h))
+}
+
+func dispositionFilenameRaw(h string) string {
 	if h == "" {
 		return ""
 	}
@@ -332,7 +408,7 @@ func parseSingBoxConfig(content string) ([]*model.Node, bool, error) {
 		if o.Transport != nil && !supportedTransport[o.Transport.Type] {
 			continue
 		}
-		nodes = append(nodes, &model.Node{Tag: o.Tag, Protocol: o.Type, Outbound: raw})
+		nodes = append(nodes, &model.Node{Tag: SafeText(o.Tag), Protocol: o.Type, Outbound: raw})
 	}
 	if len(nodes) == 0 {
 		return nil, true, fmt.Errorf("subscription: sing-box config contains no proxy outbounds: %w", errEmptySubscription)
