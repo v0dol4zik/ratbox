@@ -1,11 +1,18 @@
 package tui
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/v0dol4zik/ratbox/internal/core/clash"
 	"github.com/v0dol4zik/ratbox/internal/core/process"
 	"github.com/v0dol4zik/ratbox/internal/model"
 	"github.com/v0dol4zik/ratbox/internal/store"
@@ -18,6 +25,108 @@ func newStateTestApp(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	return New(st, process.NewManager(process.Config{DataDir: t.TempDir()}))
+}
+
+func TestCoreStateFailureReconcilesManager(t *testing.T) {
+	a := newStateTestApp(t)
+	a.running = true
+	a.client = clash.New("http://127.0.0.1:1", "")
+	a.coreSeq = 1
+	a.coreLive.Store(1)
+	a.Update(coreStateMsg{err: errors.New("synthetic restart failure"), seq: 1})
+	if a.running || a.client != nil {
+		t.Fatalf("stale state: running=%v client=%v", a.running, a.client != nil)
+	}
+}
+
+func TestStaleCoreStateIsIgnored(t *testing.T) {
+	a := newStateTestApp(t)
+	a.running = true
+	client := clash.New("http://127.0.0.1:1", "")
+	a.client = client
+	a.coreSeq = 2
+	a.Update(coreStateMsg{running: false, seq: 1})
+	if !a.running || a.client != client {
+		t.Fatal("stale core message replaced current state")
+	}
+}
+
+func TestPasswordCancelClearsInputAndAuthorization(t *testing.T) {
+	a := newStateTestApp(t)
+	a.beginPasswordInput("password: ", func(string) tea.Cmd { return nil })
+	a.inputBuf = "synthetic-secret"
+	a.starting = true
+	_, _ = a.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if a.inputBuf != "" || a.inputSubmit != nil || a.inputMasked || a.starting {
+		t.Fatal("cancel retained password input or authorization state")
+	}
+	if a.coreSeq != 1 || a.coreLive.Load() != 1 {
+		t.Fatalf("password cancellation did not invalidate operation: %d/%d", a.coreSeq, a.coreLive.Load())
+	}
+}
+
+func TestDeepCopyNodesIsIndependent(t *testing.T) {
+	original := &model.Node{ID: "id", Tag: "before", Outbound: []byte(`{"type":"direct"}`)}
+	clones := deepCopyNodes([]*model.Node{original})
+	clones[0].Tag = "after"
+	clones[0].Outbound[2] = 'X'
+	if original.Tag != "before" || string(original.Outbound) != `{"type":"direct"}` {
+		t.Fatal("clone mutation changed the original node")
+	}
+}
+
+func TestLatestSelectionWinsBeforeAPIRequest(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newStateTestApp(t)
+	node := &model.Node{ID: "node", Tag: "node", Outbound: []byte(`{"type":"direct"}`)}
+	a.store.Nodes = []*model.Node{node}
+	a.client = clash.New(srv.URL, "")
+	a.trafficEpoch = 1
+	first := a.selectNodeCmd(node)
+	second := a.selectNodeCmd(node)
+	a.Update(first())
+	if requests.Load() != 0 || a.store.ActiveNodeID != "" {
+		t.Fatal("stale selection reached the API or store")
+	}
+	a.Update(second())
+	if requests.Load() != 1 || a.store.ActiveNodeID != node.ID {
+		t.Fatalf("latest selection did not win: requests=%d active=%q", requests.Load(), a.store.ActiveNodeID)
+	}
+}
+
+func TestWaitForClashUsesOverallDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	started := time.Now()
+	if waitForClash(clash.New(srv.URL, ""), 60*time.Millisecond) {
+		t.Fatal("hanging API reported ready")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("overall deadline took %s", elapsed)
+	}
+}
+
+func TestFixCapsUsesConfiguredBinary(t *testing.T) {
+	a := newStateTestApp(t)
+	a.view = ViewSettings
+	binary := filepath.Join(t.TempDir(), "custom-sing-box")
+	if err := os.WriteFile(binary, []byte("synthetic"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.store.CoreBinary = binary
+	t.Setenv("PATH", "")
+	_, _ = a.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	if !a.inputActive || !a.inputMasked {
+		t.Fatal("configured core binary was not accepted for the sudo prompt")
+	}
 }
 
 func TestRefreshClampsNodeCursor(t *testing.T) {

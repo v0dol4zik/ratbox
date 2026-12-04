@@ -34,13 +34,11 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	st, err := store.Load(storePath)
-	if err != nil {
-		fatal(fmt.Errorf("load store: %w", err))
-	}
-
 	dataDir, _, err := store.DefaultDirs()
 	if err != nil {
+		fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		fatal(err)
 	}
 
@@ -48,13 +46,20 @@ func main() {
 	// (killOrphanCores of one murders the live core of the other)
 	lockPath := filepath.Join(dataDir, "ratbox.lock")
 	lk, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err == nil {
-		if ferr := syscall.Flock(int(lk.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); ferr != nil {
-			fmt.Fprintln(os.Stderr, "ratbox: another instance is running —", lockPath)
-			os.Exit(1)
-		}
-		// lk stays open for the whole process lifetime: the kernel drops
-		// the lock when we exit, however we exit
+	if err != nil {
+		fatal(fmt.Errorf("open instance lock: %w", err))
+	}
+	defer func() { _ = lk.Close() }()
+	if ferr := syscall.Flock(int(lk.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); ferr != nil {
+		fmt.Fprintln(os.Stderr, "ratbox: another instance is running —", lockPath)
+		os.Exit(1)
+	}
+	// lk stays open for the whole process lifetime: the kernel drops
+	// the lock when we exit, however we exit.
+
+	st, err := store.Load(storePath)
+	if err != nil {
+		fatal(fmt.Errorf("load store: %w", err))
 	}
 
 	mgr := process.NewManager(process.Config{
@@ -80,6 +85,7 @@ func main() {
 
 	p := tea.NewProgram(tui.New(st, mgr), progOpts...)
 	if _, err := p.Run(); err != nil {
+		_ = mgr.Stop()
 		fatal(fmt.Errorf("tui: %w", err))
 	}
 	if err := mgr.Stop(); err != nil {

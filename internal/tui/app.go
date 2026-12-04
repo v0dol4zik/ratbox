@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -44,6 +45,11 @@ type App struct {
 	tunIngress string // empty, checking, verified, warning; independent of core liveness
 	running    bool
 	starting   bool // a Start is in flight; a second s must not kill it
+	coreTxMu   sync.Mutex
+	coreSeq    uint64
+	coreLive   atomic.Uint64
+	selectorMu sync.Mutex
+	selectSeq  atomic.Uint64
 	latency    map[string]int
 	// sweep bookkeeping for the latency summary status
 	dSem         chan struct{} // caps concurrent delay tests at 5
@@ -103,9 +109,10 @@ type trafficTickMsg struct {
 }
 
 type delayMsg struct {
-	tag string
-	ms  int
-	err error
+	tag   string
+	ms    int
+	err   error
+	epoch uint64
 }
 
 // subFetchedMsg carries fetched subscription nodes; all store mutations
@@ -131,7 +138,7 @@ type linkParsedMsg struct {
 }
 
 // capsGrantedMsg: sudo setcap succeeded, the core may be started now.
-type capsGrantedMsg struct{}
+type capsGrantedMsg struct{ seq uint64 }
 
 // tempCoreMsg reports a failed throwaway test core bootstrap.
 type tempCoreMsg struct{ err error }
@@ -139,8 +146,12 @@ type tempCoreMsg struct{ err error }
 // nodeSelectedMsg carries a finished live selector switch; the model
 // (store, active id) is mutated in Update, never in the Cmd goroutine.
 type nodeSelectedMsg struct {
-	nodeID string
-	tag    string
+	nodeID    string
+	tag       string
+	epoch     uint64
+	selection uint64
+	bestMS    int
+	err       error
 }
 
 var errCoreNotRunning = errors.New("core is not running")
@@ -149,11 +160,13 @@ type opDoneMsg struct {
 	text  string
 	err   error
 	relog bool // refresh logs view
+	seq   uint64
 }
 
 // needSudoPromptMsg asks the user for the sudo password inside the TUI.
 type needSudoPromptMsg struct {
 	binary string
+	seq    uint64
 }
 
 type tunIngressMsg struct {
@@ -186,6 +199,7 @@ type coreStateMsg struct {
 	text    string
 	err     error
 	tunPerm bool // failed with missing CAP_NET_ADMIN (fixable via polkit)
+	seq     uint64
 }
 
 // ---------------------------------------------------------------------------
@@ -238,17 +252,34 @@ type autoSubsTickMsg struct {
 	deviceID string
 }
 
+func (a *App) nextCoreOperation() uint64 {
+	a.coreSeq++
+	a.coreLive.Store(a.coreSeq)
+	return a.coreSeq
+}
+
 func (a *App) startCoreCmd() tea.Cmd {
 	// snapshot the store in the Update thread: the goroutine below must
 	// not read model state that Update may mutate concurrently
 	opts := a.startOptions()
 	coreBinary := a.store.CoreBinary
 	tun := a.store.TunMode
+	mgr, tx, live := a.mgr, &a.coreTxMu, &a.coreLive
+	seq := a.nextCoreOperation()
+	a.starting = true
 	return func() tea.Msg {
-		msg := a.tryStartCore(opts, tun)
+		tx.Lock()
+		defer tx.Unlock()
+		if live.Load() != seq {
+			return coreStateMsg{seq: seq}
+		}
+		msg := tryStartCore(mgr, opts, tun)
 		cm, ok := msg.(coreStateMsg)
+		if ok {
+			cm.seq = seq
+		}
 		if ok && cm.running {
-			return msg
+			return cm
 		}
 		// a failed start under tun with missing capabilities:
 		// ask for the sudo password right in the TUI. polkit/pkexec is
@@ -260,39 +291,30 @@ func (a *App) startCoreCmd() tea.Cmd {
 			if binErr != nil {
 				bin = "sing-box"
 			}
-			return needSudoPromptMsg{binary: bin}
+			return needSudoPromptMsg{binary: bin, seq: seq}
 		}
-		return msg
+		return cm
 	}
 }
 
 // tryStartCore performs a single start attempt and classifies failures.
-func (a *App) tryStartCore(opts process.StartOptions, tun bool) tea.Msg {
-	if a.mgr.Running() {
-		if err := a.mgr.Stop(); err != nil {
-			return coreStateMsg{false, "", err, false}
+func tryStartCore(mgr *process.Manager, opts process.StartOptions, tun bool) tea.Msg {
+	if mgr.Running() {
+		if err := mgr.Stop(); err != nil {
+			return coreStateMsg{err: err}
 		}
 	}
-	if err := a.mgr.Start(opts); err != nil {
-		return coreStateMsg{false, "", err, errors.Is(err, process.ErrTUNAdminRequired)}
+	if err := mgr.Start(opts); err != nil {
+		return coreStateMsg{err: err, tunPerm: errors.Is(err, process.ErrTUNAdminRequired)}
 	}
-	c := clash.New(a.mgr.Controller(), a.mgr.Secret())
-	// wait until the clash api is up (max ~5s)
-	var ok bool
-	for i := 0; i < 50; i++ {
-		if _, err := c.Version(); err == nil {
-			ok = true
-			break
+	c := clash.New(mgr.Controller(), mgr.Secret())
+	if !waitForClash(c, 5*time.Second) {
+		_ = mgr.Stop()
+		if tun && coreDiedOnPerm(mgr) {
+			return coreStateMsg{err: errors.New("insufficient permissions for tun (CAP_NET_ADMIN)"), tunPerm: true}
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !ok {
-		_ = a.mgr.Stop()
-		if tun && a.coreDiedOnPerm() {
-			return coreStateMsg{false, "", errors.New("insufficient permissions for tun (CAP_NET_ADMIN)"), true}
-		}
-		detail := a.lastCoreErr()
-		return coreStateMsg{false, "", fmt.Errorf("clash api not responding%s", detail), false}
+		detail := lastCoreErr(mgr)
+		return coreStateMsg{err: fmt.Errorf("clash api not responding%s", detail)}
 	}
 	var selectErr error
 	if opts.Auto {
@@ -301,37 +323,56 @@ func (a *App) tryStartCore(opts process.StartOptions, tun bool) tea.Msg {
 		selectErr = c.Select(process.SelectorTag, opts.ActiveTag)
 	}
 	if selectErr != nil {
-		_ = a.mgr.Stop()
-		return coreStateMsg{false, "", fmt.Errorf("select node: %w", selectErr), false}
+		_ = mgr.Stop()
+		return coreStateMsg{err: fmt.Errorf("select node: %w", selectErr)}
 	}
 	if opts.TunSystemSetup {
-		if err := a.mgr.ConfigureTUNDNS(); err != nil {
-			_ = a.mgr.Stop()
-			return coreStateMsg{false, "", err, false}
+		if err := mgr.ConfigureTUNDNS(); err != nil {
+			_ = mgr.Stop()
+			return coreStateMsg{err: err}
 		}
 	}
 	text := ""
 	if tun {
-		diagnostic := a.mgr.TUNRouteDiagnostic()
+		diagnostic := mgr.TUNRouteDiagnostic()
 		if opts.TunAutoRedirect {
 			diagnostic = "TUN uses sing-box auto_redirect + system stack; kernel route lookup alone does not describe nftables redirection"
 		}
-		a.mgr.LogDiagnostic(diagnostic)
+		mgr.LogDiagnostic(diagnostic)
 		if strings.Contains(diagnostic, "warning") {
 			text = diagnostic
 		}
-		if capture := a.mgr.TUNForeignCaptureDiagnostic(); !opts.TunAutoRedirect && capture != "" {
-			a.mgr.LogDiagnostic(capture)
+		if capture := mgr.TUNForeignCaptureDiagnostic(); !opts.TunAutoRedirect && capture != "" {
+			mgr.LogDiagnostic(capture)
 			text = capture
 		}
 	}
-	return coreStateMsg{true, text, nil, false}
+	return coreStateMsg{running: true, text: text}
+}
+
+func waitForClash(c *clash.Client, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		if _, err := c.VersionContext(ctx); err == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // toggleTun flips the tun mode (restarts the core when running).
 func (a *App) toggleTun() tea.Cmd {
+	old := a.store.TunMode
 	a.store.TunMode = !a.store.TunMode
-	_ = a.store.Save()
+	if !a.saveStore() {
+		a.store.TunMode = old
+		return nil
+	}
 	state := "off"
 	if a.store.TunMode {
 		state = "on"
@@ -346,8 +387,12 @@ func (a *App) toggleTun() tea.Cmd {
 
 // toggleAuto flips the urltest "auto" group as the selector target.
 func (a *App) toggleAuto() tea.Cmd {
+	old := a.store.AutoMode
 	a.store.AutoMode = !a.store.AutoMode
-	_ = a.store.Save()
+	if !a.saveStore() {
+		a.store.AutoMode = old
+		return nil
+	}
 	a.autoNow = ""
 	state := "off"
 	if a.store.AutoMode {
@@ -363,11 +408,15 @@ func (a *App) toggleAuto() tea.Cmd {
 
 // cycleProfile switches the routing profile: global -> RU bypass.
 func (a *App) cycleProfile() tea.Cmd {
+	old := a.store.RoutingProfile
 	a.store.RoutingProfile++
 	if a.store.RoutingProfile > process.ProfileRUBypass {
 		a.store.RoutingProfile = process.ProfileGlobal
 	}
-	_ = a.store.Save()
+	if !a.saveStore() {
+		a.store.RoutingProfile = old
+		return nil
+	}
 	return a.applyProfileStatus()
 }
 
@@ -386,8 +435,12 @@ func (a *App) applyProfileStatus() tea.Cmd {
 
 // toggleAutostart flips the startup core launch (applies at next start).
 func (a *App) toggleAutostart() tea.Cmd {
+	old := a.store.AutoStart
 	a.store.AutoStart = !a.store.AutoStart
-	_ = a.store.Save()
+	if !a.saveStore() {
+		a.store.AutoStart = old
+		return nil
+	}
 	state := "off"
 	if a.store.AutoStart {
 		state = "on"
@@ -440,8 +493,12 @@ func (a *App) editSetting(idx int) tea.Cmd {
 			if port == a.store.MixedPort {
 				return func() tea.Msg { return opDoneMsg{text: "port unchanged", err: nil} }
 			}
+			old := a.store.MixedPort
 			a.store.MixedPort = port
-			_ = a.store.Save()
+			if !a.saveStore() {
+				a.store.MixedPort = old
+				return nil
+			}
 			if a.mgr.Running() {
 				a.syncManagerConfig()
 				a.status = fmt.Sprintf("port %d — restarting core…", port)
@@ -463,9 +520,12 @@ func (a *App) editSetting(idx int) tea.Cmd {
 					return func() tea.Msg { return opDoneMsg{text: "binary not found", err: err} }
 				}
 			}
-			_ = a.store.Save()
+			old := a.store.CoreBinary
 			a.store.CoreBinary = s
-			_ = a.store.Save()
+			if !a.saveStore() {
+				a.store.CoreBinary = old
+				return nil
+			}
 			if a.mgr.Running() {
 				a.syncManagerConfig()
 				a.status = "core binary — restarting core…"
@@ -506,19 +566,19 @@ func normKey(k tea.KeyMsg) string {
 // bestNodeMsg reports the bootstrap node pick result; the node id is
 // resolved from the tag in Update (no store reads from the goroutine).
 type bestNodeMsg struct {
-	tag string
-	ms  int
-	err error
+	tag       string
+	ms        int
+	err       error
+	epoch     uint64
+	selection uint64
 }
 
 // pickBestNodeCmd delay-tests every node in parallel and selects the
 // fastest one. Runs after a cold start with no explicit selection.
 func (a *App) pickBestNodeCmd() tea.Cmd {
-	c := a.client
-	tags := make([]string, 0, len(a.store.Nodes)) // snapshot taken in Update
-	for _, n := range a.store.Nodes {
-		tags = append(tags, n.Tag)
-	}
+	c, epoch := a.client, a.trafficEpoch
+	selection := a.selectSeq.Load()
+	tags := a.tunnelNodeTags()
 	return func() tea.Msg {
 		if c == nil || len(tags) == 0 {
 			return nil
@@ -527,7 +587,7 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 			tag string
 			ms  int
 		}
-		results := make(chan result, len(a.store.Nodes))
+		results := make(chan result, len(tags))
 		semi := make(chan struct{}, 5)
 		var wg sync.WaitGroup
 		for _, tag := range tags {
@@ -536,7 +596,10 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 			go func(tag string) {
 				defer wg.Done()
 				defer func() { <-semi }()
-				if ms, err := c.Delay(tag, 3*time.Second, clash.DefaultTestURL); err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				ms, err := c.DelayContext(ctx, tag, 3*time.Second, clash.DefaultTestURL)
+				cancel()
+				if err == nil {
 					results <- result{tag, ms}
 				}
 			}(tag)
@@ -550,16 +613,9 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 			}
 		}
 		if best == "" {
-			return bestNodeMsg{err: errors.New("all nodes failed the delay test")}
+			return bestNodeMsg{err: errors.New("all nodes failed the delay test"), epoch: epoch, selection: selection}
 		}
-		if best == "" {
-			return bestNodeMsg{err: errors.New("all nodes failed the delay test")}
-		}
-		if err := c.Select(process.SelectorTag, best); err != nil {
-			return bestNodeMsg{err: err}
-		}
-		// bestID is resolved in Update (case bestNodeMsg) — no store reads here
-		return bestNodeMsg{tag: best, ms: bestMs}
+		return bestNodeMsg{tag: best, ms: bestMs, epoch: epoch, selection: selection}
 	}
 }
 
@@ -568,6 +624,7 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 // routes, dies right after collecting the results.
 func (a *App) tempTestCmd(tags []string) tea.Cmd {
 	nodes := deepCopyNodes(a.store.Nodes) // snapshots taken in Update
+	epoch := a.trafficEpoch
 	if tags == nil {
 		tags = make([]string, 0, len(nodes))
 		for _, n := range nodes {
@@ -590,15 +647,7 @@ func (a *App) tempTestCmd(tags []string) tea.Cmd {
 		}
 		defer func() { _ = tm.Stop() }()
 		cc := clash.New(tm.Controller(), tm.Secret())
-		apiUp := false
-		for i := 0; i < 50; i++ {
-			if _, err := cc.Version(); err == nil {
-				apiUp = true
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !apiUp {
+		if !waitForClash(cc, 5*time.Second) {
 			return tempCoreMsg{err: errors.New("temporary core: clash api not responding")}
 		}
 		var (
@@ -613,11 +662,13 @@ func (a *App) tempTestCmd(tags []string) tea.Cmd {
 			go func(tag string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				ms, err := cc.Delay(tag, 5*time.Second, clash.DefaultTestURL)
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				ms, err := cc.DelayContext(ctx, tag, 5*time.Second, clash.DefaultTestURL)
+				cancel()
 				mu.Lock()
 				defer mu.Unlock()
 				msgs = append(msgs, tea.Cmd(func() tea.Msg {
-					return delayMsg{tag: tag, ms: ms, err: err}
+					return delayMsg{tag: tag, ms: ms, err: err, epoch: epoch}
 				}))
 			}(tag)
 		}
@@ -646,22 +697,7 @@ func (a *App) startOptions() process.StartOptions {
 	if n := a.store.Node(a.store.ActiveNodeID); n != nil {
 		activeTag = n.Tag
 	}
-	nodes := a.store.Nodes
-	filtered := false
-	if id := a.store.ActiveSubID; id != "" {
-		if a.store.Sub(id) != nil {
-			var picked []*model.Node
-			for _, n := range a.store.Nodes {
-				if n.SubID == "" || n.SubID == id {
-					picked = append(picked, n)
-				}
-			}
-			nodes, filtered = picked, true
-		}
-	}
-	if !filtered {
-		nodes = deepCopyNodes(a.store.Nodes)
-	}
+	nodes := a.tunnelNodes()
 	return process.StartOptions{
 		Nodes:           nodes,
 		ActiveTag:       activeTag,
@@ -675,10 +711,41 @@ func (a *App) startOptions() process.StartOptions {
 	}
 }
 
+func (a *App) tunnelNodes() []*model.Node {
+	if id := a.store.ActiveSubID; id != "" && a.store.Sub(id) != nil {
+		picked := make([]*model.Node, 0, len(a.store.Nodes))
+		for _, n := range a.store.Nodes {
+			if n.SubID == "" || n.SubID == id {
+				picked = append(picked, n)
+			}
+		}
+		return deepCopyNodes(picked)
+	}
+	return deepCopyNodes(a.store.Nodes)
+}
+
+func (a *App) tunnelNodeTags() []string {
+	tags := make([]string, 0, a.tunnelNodeCount())
+	for _, n := range a.store.Nodes {
+		if a.store.ActiveSubID != "" && a.store.Sub(a.store.ActiveSubID) != nil &&
+			n.SubID != "" && n.SubID != a.store.ActiveSubID {
+			continue
+		}
+		tags = append(tags, n.Tag)
+	}
+	return tags
+}
+
+func (a *App) nodeInTunnel(node *model.Node) bool {
+	id := a.store.ActiveSubID
+	return id == "" || a.store.Sub(id) == nil || node.SubID == "" || node.SubID == id
+}
+
 // lastCoreErr extracts the last FATAL/ERROR line from the core logs, if any.
-func (a *App) lastCoreErr() string {
-	for i := len(a.mgr.Logs()) - 1; i >= 0; i-- {
-		l := a.mgr.Logs()[i]
+func lastCoreErr(mgr *process.Manager) string {
+	logs := mgr.Logs()
+	for i := len(logs) - 1; i >= 0; i-- {
+		l := logs[i]
 		if strings.Contains(l, "FATAL") || strings.Contains(l, "ERROR") {
 			// cut ansi/log prefixes: keep the tail after "FATAL]"
 			if j := strings.LastIndex(l, "] "); j >= 0 {
@@ -691,8 +758,8 @@ func (a *App) lastCoreErr() string {
 }
 
 // coreDiedOnPerm reports whether the core died because of missing capabilities.
-func (a *App) coreDiedOnPerm() bool {
-	for _, l := range a.mgr.Logs() {
+func coreDiedOnPerm(mgr *process.Manager) bool {
+	for _, l := range mgr.Logs() {
 		if strings.Contains(l, "operation not permitted") {
 			return true
 		}
@@ -701,9 +768,17 @@ func (a *App) coreDiedOnPerm() bool {
 }
 
 func (a *App) stopCoreCmd() tea.Cmd {
+	mgr, tx, live := a.mgr, &a.coreTxMu, &a.coreLive
+	seq := a.nextCoreOperation()
+	a.starting = false
 	return func() tea.Msg {
-		err := a.mgr.Stop()
-		return coreStateMsg{false, "", err, false}
+		tx.Lock()
+		defer tx.Unlock()
+		if live.Load() != seq {
+			return coreStateMsg{seq: seq}
+		}
+		err := mgr.Stop()
+		return coreStateMsg{err: err, seq: seq}
 	}
 }
 
@@ -726,19 +801,21 @@ func trafficTickCmd(app *App) tea.Cmd {
 }
 
 func delayCmd(app *App, tag string) tea.Cmd {
-	c := app.client // snapshot: see trafficTickCmd
+	c, sem, epoch := app.client, app.dSem, app.trafficEpoch // snapshots: see trafficTickCmd
 	return func() tea.Msg {
 		if c == nil {
-			return delayMsg{tag: tag, err: fmt.Errorf("core is not running")}
+			return delayMsg{tag: tag, err: fmt.Errorf("core is not running"), epoch: epoch}
 		}
 		// at most 5 probes in flight: a full-strength volley trips over
 		// wifi aps and ISP rate-limits and paints every node dead
-		if app.dSem != nil {
-			app.dSem <- struct{}{}
-			defer func() { <-app.dSem }()
+		if sem != nil {
+			sem <- struct{}{}
+			defer func() { <-sem }()
 		}
-		ms, err := c.Delay(tag, 5*time.Second, clash.DefaultTestURL)
-		return delayMsg{tag: tag, ms: ms, err: err}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		ms, err := c.DelayContext(ctx, tag, 5*time.Second, clash.DefaultTestURL)
+		return delayMsg{tag: tag, ms: ms, err: err, epoch: epoch}
 	}
 }
 
@@ -808,14 +885,30 @@ func (a *App) updateSubCmd() tea.Cmd {
 }
 
 func (a *App) selectNodeCmd(node *model.Node) tea.Cmd {
+	return a.selectCmd(node, -1)
+}
+
+func (a *App) selectBestNodeCmd(node *model.Node, ms int) tea.Cmd {
+	return a.selectCmd(node, ms)
+}
+
+func (a *App) selectCmd(node *model.Node, bestMS int) tea.Cmd {
+	c, epoch, id, tag := a.client, a.trafficEpoch, node.ID, node.Tag
+	selection, mu := &a.selectSeq, &a.selectorMu
+	seq := selection.Add(1)
 	return func() tea.Msg {
-		if a.client == nil {
-			return opDoneMsg{text: "core is not running", err: errCoreNotRunning}
+		if c == nil {
+			return nodeSelectedMsg{epoch: epoch, selection: seq, bestMS: bestMS, err: errCoreNotRunning}
 		}
-		if err := a.client.Select(process.SelectorTag, node.Tag); err != nil {
-			return opDoneMsg{text: "select failed", err: err}
+		mu.Lock()
+		defer mu.Unlock()
+		if selection.Load() != seq {
+			return nodeSelectedMsg{epoch: epoch, selection: seq, bestMS: bestMS}
 		}
-		return nodeSelectedMsg{nodeID: node.ID, tag: node.Tag}
+		if err := c.Select(process.SelectorTag, tag); err != nil {
+			return nodeSelectedMsg{epoch: epoch, selection: seq, bestMS: bestMS, err: err}
+		}
+		return nodeSelectedMsg{nodeID: id, tag: tag, epoch: epoch, selection: seq, bestMS: bestMS}
 	}
 }
 
@@ -867,6 +960,7 @@ func (a *App) tunnelNodeCount() int {
 
 func (a *App) resetClient() {
 	a.trafficEpoch++
+	a.selectSeq.Add(1)
 	a.tunIngress = ""
 	a.rateUp, a.rateDown = 0, 0
 	a.traffic = clash.Traffic{}
@@ -881,6 +975,12 @@ func (a *App) resetClient() {
 // ---------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------
+
+func (a *App) cancelTestSweep() {
+	a.testTotal, a.testDone, a.testOk, a.testErr = 0, 0, 0, ""
+	a.testing = make(map[string]bool)
+	a.tempActive = false
+}
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	defer a.clampCursors()
@@ -922,6 +1022,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, spinTickCmd()
 
 	case delayMsg:
+		if m.epoch != a.trafficEpoch || !a.testing[m.tag] {
+			return a, nil
+		}
 		if m.err != nil {
 			a.latency[m.tag] = -1
 			if a.testErr == "" {
@@ -952,6 +1055,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case needSudoPromptMsg:
+		if m.seq != a.coreSeq {
+			return a, nil
+		}
+		a.starting = false
+		a.cancelTestSweep()
+		a.running = a.mgr.Running()
+		a.resetClient()
+		if !a.running {
+			a.startedAt = time.Time{}
+		}
 		if a.sudoAttempts >= 3 {
 			a.status, a.statusErr = "run manually: sudo setcap 'cap_net_admin,cap_net_raw=ep' "+m.binary, true
 			return a, nil
@@ -966,8 +1079,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				bin = "<sing-box>"
 			}
 		}
-		a.beginPasswordInput("sudo password (TUN setup, Esc to cancel): ", func(pw string) tea.Cmd {
-			return a.sudoSetcapCmd(pw, bin)
+		a.beginPasswordInput("sudo password: ", func(pw string) tea.Cmd {
+			return a.sudoSetcapCmd(pw, bin, m.seq)
 		})
 		return a, nil
 
@@ -986,16 +1099,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case coreStateMsg:
-		a.starting = false
-		if m.err != nil {
-			a.status, a.statusErr = "core: "+m.err.Error(), true
+		if m.seq != a.coreSeq {
 			return a, nil
 		}
-		a.running = m.running
+		a.starting = false
+		a.cancelTestSweep()
+		a.running = a.mgr.Running()
 		a.resetClient()
+		if a.running {
+			a.startedAt = time.Unix(a.mgr.StartedAt(), 0)
+		} else {
+			a.startedAt = time.Time{}
+		}
+		if m.err != nil {
+			a.status, a.statusErr = "core: "+m.err.Error(), true
+			if a.running {
+				return a, trafficTickCmd(a)
+			}
+			return a, nil
+		}
 		if m.running {
+			if !a.running {
+				a.status, a.statusErr = "core exited during startup — see the logs tab (3)", true
+				return a, nil
+			}
 			a.sudoAttempts = 0
-			a.startedAt = time.Now()
 			a.status, a.statusErr = "core started", false
 			if m.text != "" {
 				a.status, a.statusErr = m.text, true
@@ -1018,23 +1146,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case bestNodeMsg:
+		if m.epoch != a.trafficEpoch || m.selection != a.selectSeq.Load() {
+			return a, nil
+		}
 		if m.err != nil {
 			a.status, a.statusErr = "node bootstrap failed: "+m.err.Error()+" — press m to turn tun off", true
 			return a, nil
 		}
-		if n := a.store.Node(a.store.ActiveNodeID); n == nil || n.Tag != m.tag {
-			for _, n := range a.store.Nodes {
-				if n.Tag == m.tag {
-					a.store.ActiveNodeID = n.ID
-					break
-				}
-			}
-		}
-		if err := a.store.Save(); err != nil {
-			a.status, a.statusErr = "save failed: "+err.Error(), true
+		if a.store.ActiveNodeID != "" {
 			return a, nil
 		}
-		a.status, a.statusErr = fmt.Sprintf("auto-picked the fastest node: %s (%dms)", m.tag, m.ms), false
+		for _, n := range a.store.Nodes {
+			if n.Tag == m.tag {
+				return a, a.selectBestNodeCmd(n, m.ms)
+			}
+		}
 		return a, nil
 
 	case autoSubsTickMsg:
@@ -1087,6 +1213,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if name == "" {
 				name = m.fname // content-disposition beats sub-XXXXXX
 			}
+			a.cancelTestSweep()
 			subObj := a.store.AddSubscription(name, m.url, m.nodes)
 			up, down, tot, exp := subInfoFields(m.info)
 			a.store.UpdateSubMeta(subObj.ID, up, down, tot, exp, time.Now().Unix())
@@ -1118,6 +1245,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.status, a.statusErr = fmt.Sprintf("%s: up to date (%d nodes)", subObj.Name, len(m.nodes)), false
 			return a, nil
 		}
+		a.cancelTestSweep()
 		store.ReplaceSubNodes(a.store, subObj, m.nodes)
 		a.pruneLatency()
 		if err := a.store.Save(); err != nil {
@@ -1136,6 +1264,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		node := m.node
+		a.cancelTestSweep()
 		a.store.AddManualNode(node)
 		if err := a.store.Save(); err != nil {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
@@ -1151,26 +1280,49 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case capsGrantedMsg:
+		if m.seq != a.coreSeq {
+			return a, nil
+		}
 		a.status, a.statusErr = "TUN authorization granted — starting core…", false
-		a.starting = true
 		return a, a.startCoreCmd()
 
 	case nodeSelectedMsg:
+		if m.epoch != a.trafficEpoch || m.selection != a.selectSeq.Load() {
+			return a, nil
+		}
+		if m.err != nil {
+			a.status, a.statusErr = "select failed: "+m.err.Error(), true
+			return a, nil
+		}
+		if m.bestMS >= 0 && a.store.ActiveNodeID != "" {
+			return a, nil
+		}
+		n := a.store.Node(m.nodeID)
+		if n == nil || n.Tag != m.tag {
+			return a, nil
+		}
 		a.store.ActiveNodeID = m.nodeID
 		if err := a.store.Save(); err != nil {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
 			return a, nil
 		}
-		a.status, a.statusErr = "selected: "+m.tag, false
+		if m.bestMS >= 0 {
+			a.status, a.statusErr = fmt.Sprintf("auto-picked the fastest node: %s (%dms)", m.tag, m.bestMS), false
+		} else {
+			a.status, a.statusErr = "selected: "+m.tag, false
+		}
 		return a, nil
 
 	case opDoneMsg:
+		if m.seq != 0 && m.seq != a.coreSeq {
+			return a, nil
+		}
 		if m.err != nil && process.IsAuthError(m.err) {
 			if a.sudoAttempts < 3 {
 				a.sudoAttempts++
 				a.status, a.statusErr = "wrong password, try again", true
-				a.beginPasswordInput("sudo password (TUN setup, Esc to cancel): ", func(pw string) tea.Cmd {
-					return a.sudoSetcapCmd(pw, a.sudoBin)
+				a.beginPasswordInput("sudo password: ", func(pw string) tea.Cmd {
+					return a.sudoSetcapCmd(pw, a.sudoBin, m.seq)
 				})
 				return a, nil
 			}
@@ -1205,11 +1357,20 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			raw := a.inputBuf
 			a.inputActive = false
 			a.inputBuf = "" // drop the secret from memory asap
+			a.inputMasked = false
 			cmd := a.inputSubmit(raw)
 			a.inputSubmit = nil
 			return a, cmd
 		case tea.KeyEsc, tea.KeyCtrlC:
+			masked := a.inputMasked
 			a.inputActive = false
+			a.inputBuf = ""
+			a.inputMasked = false
+			a.inputSubmit = nil
+			if masked {
+				a.nextCoreOperation()
+				a.starting = false
+			}
 			a.status = "cancelled"
 			return a, nil
 		case tea.KeyBackspace:
@@ -1229,7 +1390,10 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch normKey(k) {
 	case "q", "ctrl+c":
+		a.nextCoreOperation()
+		a.coreTxMu.Lock()
 		_ = a.mgr.Stop()
+		a.coreTxMu.Unlock()
 		return a, tea.Quit
 	case "1":
 		a.view = ViewNodes
@@ -1302,8 +1466,12 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if a.mgr.Running() {
 				return a, a.selectNodeCmd(n)
 			}
+			oldActive := a.store.ActiveNodeID
 			a.store.ActiveNodeID = n.ID
-			_ = a.store.Save()
+			if !a.saveStore() {
+				a.store.ActiveNodeID = oldActive
+				return a, nil
+			}
 			a.status = "starting core on " + n.Tag + "…"
 			a.starting = true
 			return a, a.startCoreCmd()
@@ -1317,10 +1485,10 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			n := a.store.Nodes[a.nodeIdx]
 			a.testTotal, a.testDone, a.testOk, a.testErr = 1, 0, 0, ""
 			a.testing[n.Tag] = true // animated until the probe answers
-			if a.client == nil {
+			if a.client == nil || !a.nodeInTunnel(n) {
 				// no core: probe through a throwaway no-tun instance
 				a.tempActive = true
-				a.status = "testing " + n.Tag + " (no core — temporary core…)…"
+				a.status = "testing " + n.Tag + " (temporary core…)…"
 				return a, tea.Batch(a.tempTestCmd([]string{n.Tag}), spinTickCmd())
 			}
 			a.status = "testing " + n.Tag + "…"
@@ -1334,10 +1502,10 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if a.tempActive {
 				return a, nil
 			}
-			if a.client == nil {
+			if a.client == nil || (a.store.ActiveSubID != "" && a.store.Sub(a.store.ActiveSubID) != nil) {
 				// no core: probe through a throwaway no-tun instance
 				a.tempActive = true
-				a.status = "testing all nodes (no core — temporary core…)…"
+				a.status = "testing all nodes (temporary core…)…"
 				a.testTotal, a.testDone, a.testOk, a.testErr = len(a.store.Nodes), 0, 0, ""
 				for _, n := range a.store.Nodes {
 					a.testing[n.Tag] = true
@@ -1360,9 +1528,12 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			n := a.store.Nodes[a.nodeIdx]
+			a.cancelTestSweep()
 			a.store.RemoveNode(n.ID)
 			a.pruneLatency()
-			_ = a.store.Save()
+			if !a.saveStore() {
+				return a, nil
+			}
 			if a.nodeIdx >= len(a.store.Nodes) && a.nodeIdx > 0 {
 				a.nodeIdx--
 			}
@@ -1421,6 +1592,7 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			sub := a.store.Subs[a.subIdx]
+			a.cancelTestSweep()
 			a.store.ClearSubscription(sub.ID)
 			if a.store.ActiveSubID == sub.ID {
 				a.store.ActiveSubID = ""
@@ -1455,9 +1627,12 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			s := a.store.Subs[a.subIdx]
+			a.cancelTestSweep()
 			a.store.RemoveSubscription(s.ID)
 			a.pruneLatency()
-			_ = a.store.Save()
+			if !a.saveStore() {
+				return a, nil
+			}
 			if a.subIdx >= len(a.store.Subs) && a.subIdx > 0 {
 				a.subIdx--
 			}
@@ -1480,13 +1655,14 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "x":
 			// re-run the one-time tun caps grant for the core binary
 			// (needed after a sing-box upgrade or path change)
-			bin, err := process.ResolveBinaryPath("")
+			bin, err := process.ResolveBinaryPath(a.store.CoreBinary)
 			if err != nil {
 				a.status, a.statusErr = err.Error(), true
 				return a, nil
 			}
+			seq := a.nextCoreOperation()
 			a.beginPasswordInput("sudo password (tun caps, esc to cancel): ", func(pw string) tea.Cmd {
-				return a.sudoSetcapCmd(pw, bin)
+				return a.sudoSetcapCmd(pw, bin, seq)
 			})
 		case "esc":
 			a.view = ViewNodes
@@ -1520,6 +1696,14 @@ func (a *App) beginInput(prompt string, submit func(string) tea.Cmd) {
 	a.inputSubmit = submit
 }
 
+func (a *App) saveStore() bool {
+	if err := a.store.Save(); err != nil {
+		a.status, a.statusErr = "save failed: "+err.Error(), true
+		return false
+	}
+	return true
+}
+
 // beginPasswordInput starts a hidden input used for sudo credentials.
 func (a *App) beginPasswordInput(prompt string, submit func(string) tea.Cmd) {
 	a.beginInput(prompt, submit)
@@ -1529,17 +1713,17 @@ func (a *App) beginPasswordInput(prompt string, submit func(string) tea.Cmd) {
 // sudoSetcapCmd grants caps via sudo using the entered password and
 // restarts the core on success. The password lives only in memory:
 // cleared on submit, zeroized in RunSetCapsSudo, never stored anywhere.
-func (a *App) sudoSetcapCmd(pw, bin string) tea.Cmd {
+func (a *App) sudoSetcapCmd(pw, bin string, seq uint64) tea.Cmd {
 	return func() tea.Msg {
 		err := process.RunSetCapsSudo(bin, []byte(pw))
 		if err != nil {
 			msg := err.Error()
 			if strings.Contains(msg, "incorrect password") || strings.Contains(msg, "no password was provided") {
-				return opDoneMsg{text: "wrong sudo password", err: err}
+				return opDoneMsg{text: "wrong sudo password", err: err, seq: seq}
 			}
-			return opDoneMsg{text: "setcap", err: err}
+			return opDoneMsg{text: "setcap", err: err, seq: seq}
 		}
-		return capsGrantedMsg{}
+		return capsGrantedMsg{seq: seq}
 	}
 }
 
@@ -1556,7 +1740,14 @@ func isHTTPURL(raw string) bool {
 
 func deepCopyNodes(src []*model.Node) []*model.Node {
 	out := make([]*model.Node, len(src))
-	copy(out, src)
+	for i, n := range src {
+		if n == nil {
+			continue
+		}
+		clone := *n
+		clone.Outbound = append(n.Outbound[:0:0], n.Outbound...)
+		out[i] = &clone
+	}
 	return out
 }
 

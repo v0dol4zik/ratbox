@@ -1,6 +1,8 @@
 package process
 
 import (
+	"bytes"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -15,6 +17,23 @@ func TestGrantScript(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("script missing %q:\n%s", want, s)
 		}
+	}
+}
+
+func TestSetCapsWipesPasswordOnEarlyFailure(t *testing.T) {
+	t.Setenv("PATH", "")
+	password := []byte("synthetic-password")
+	if err := RunSetCapsSudo("unused", password); err == nil {
+		t.Fatal("missing tools unexpectedly succeeded")
+	}
+	if !bytes.Equal(password, make([]byte, len(password))) {
+		t.Fatal("password was not wiped after an early error")
+	}
+}
+
+func TestSudoPolicyFailureIsNotWrongPassword(t *testing.T) {
+	if IsAuthError(errors.New("user is not in the sudoers file")) {
+		t.Fatal("sudo policy failure must not trigger password retries")
 	}
 }
 

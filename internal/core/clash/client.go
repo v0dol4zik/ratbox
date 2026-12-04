@@ -103,11 +103,16 @@ type delayResult struct {
 
 // Delay performs an urltest through the named proxy and returns the delay in ms.
 func (c *Client) Delay(node string, timeout time.Duration, testURL string) (int, error) {
+	return c.DelayContext(context.Background(), node, timeout, testURL)
+}
+
+// DelayContext is Delay with a caller-controlled overall deadline.
+func (c *Client) DelayContext(ctx context.Context, node string, timeout time.Duration, testURL string) (int, error) {
 	if testURL == "" {
 		testURL = DefaultTestURL
 	}
 	query := "?timeout=" + strconvMs(timeout) + "&url=" + url.QueryEscape(testURL)
-	data, err := c.do(http.MethodGet, "/proxies/"+url.PathEscape(node)+"/delay"+query, nil)
+	data, err := c.doContext(ctx, http.MethodGet, "/proxies/"+url.PathEscape(node)+"/delay"+query, nil)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", node, err)
 	}
@@ -161,7 +166,12 @@ func (c *Client) Traffic() (Traffic, error) {
 }
 
 func (c *Client) Version() (string, error) {
-	data, err := c.do(http.MethodGet, "/version", nil)
+	return c.VersionContext(context.Background())
+}
+
+// VersionContext is Version with a caller-controlled deadline.
+func (c *Client) VersionContext(ctx context.Context) (string, error) {
+	data, err := c.doContext(ctx, http.MethodGet, "/version", nil)
 	if err != nil {
 		return "", err
 	}

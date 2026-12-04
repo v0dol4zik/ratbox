@@ -228,6 +228,9 @@ func (m *Manager) Start(opts StartOptions) error {
 		return fmt.Errorf("start %s: %w", binary, err)
 	}
 	m.cmd = cmd
+	// Errors and permission diagnostics belong to this launch only. Keeping
+	// previous FATAL lines can misclassify a later, unrelated startup failure.
+	m.logs = nil
 	m.started = true
 	m.controller = "http://" + controller
 	m.secret = secret
@@ -592,6 +595,11 @@ func killOrphanCores(dataDir string, mixedPort int) {
 // disk.
 // A valid cached sudo ticket (or NOPASSWD) skips the password entirely.
 func RunSetCapsSudo(binary string, password []byte) error {
+	defer func() {
+		for i := range password {
+			password[i] = 0
+		}
+	}()
 	sudo, err := exec.LookPath("sudo")
 	if err != nil {
 		return fmt.Errorf("sudo not found")
@@ -630,6 +638,11 @@ func RunSetCapsSudo(binary string, password []byte) error {
 	// the append() copy of the password used to live on the heap until GC;
 	// hold it in an explicit buffer and wipe it right after the write
 	pwb := make([]byte, len(password)+1)
+	defer func() {
+		for i := range pwb {
+			pwb[i] = 0
+		}
+	}()
 	copy(pwb, password)
 	pwb[len(password)] = '\n'
 	_, _ = stdin.Write(pwb)
@@ -684,8 +697,6 @@ func IsAuthError(err error) bool {
 		"try again",
 		"попробуйте ещё раз",
 		"authentication failure",
-		"а также не в файле sudoers",
-		"is not in the sudoers file",
 	} {
 		if strings.Contains(msg, p) {
 			return true

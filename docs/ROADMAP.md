@@ -5,6 +5,22 @@ here in the same commit.
 
 ## Unreleased
 
+### Isolated core operations
+
+- [x] start/stop/restart transactions are serialized and carry operation ids;
+        stale starts cannot run after quit, selector changes have their own
+        sequence, and fastest-node bootstrap yields to manual selection
+- [x] core failures reconcile the header/client with the locked manager state;
+        node snapshots are deep copies, probes use the active profile and old
+        sweeps are invalidated on session or node-set changes
+- [x] Clash readiness uses one overall deadline, logs belong to one launch,
+        instance-lock errors are fatal, TUI errors stop the core, custom core
+        paths are honored by the caps flow, and masked cancellation clears
+        input. Settings no longer ignore save failures
+- [x] regressions cover stale core/select messages, immutable snapshots,
+        password cancellation, early sudo errors and a hanging Clash API;
+        the full race suite passes. Live-host TUN and real sudo were not enabled
+
 ### Stable refresh and cursor state
 
 - [x] manual and legacy nodes receive unique ids; refreshes reuse ids by
