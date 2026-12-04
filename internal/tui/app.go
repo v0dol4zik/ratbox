@@ -1087,7 +1087,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if name == "" {
 				name = m.fname // content-disposition beats sub-XXXXXX
 			}
-			subObj := a.store.AddSubscription(name, m.url, uniquifyTags(a.store, m.nodes))
+			subObj := a.store.AddSubscription(name, m.url, m.nodes)
 			up, down, tot, exp := subInfoFields(m.info)
 			a.store.UpdateSubMeta(subObj.ID, up, down, tot, exp, time.Now().Unix())
 			if err := a.store.Save(); err != nil {
@@ -1115,7 +1115,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.status, a.statusErr = fmt.Sprintf("%s: up to date (%d nodes)", subObj.Name, len(m.nodes)), false
 			return a, nil
 		}
-		store.ReplaceSubNodes(a.store, subObj, uniquifyTags(a.store, m.nodes))
+		store.ReplaceSubNodes(a.store, subObj, m.nodes)
 		if err := a.store.Save(); err != nil {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
 			return a, nil
@@ -1555,13 +1555,6 @@ func deepCopyNodes(src []*model.Node) []*model.Node {
 	out := make([]*model.Node, len(src))
 	copy(out, src)
 	return out
-}
-
-func uniquifyTags(st *store.Store, nodes []*model.Node) []*model.Node {
-	for _, n := range nodes {
-		n.Tag = st.UniqueTag(n.Tag)
-	}
-	return nodes
 }
 
 // subInfoFields unpacks provider metadata for UpdateSubMeta (0s when absent).

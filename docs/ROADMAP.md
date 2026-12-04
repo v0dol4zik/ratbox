@@ -3,6 +3,20 @@
 Working plan, kept in sync with reality. Everything done gets crossed out
 here in the same commit.
 
+## Unreleased
+
+### Unique outbound tags
+
+- [x] subscription imports and refreshes assign tags unique within the batch
+        and across other nodes; manual imports and old stores also avoid the
+        reserved `ratbox`, `auto` and `direct` outbound tags
+- [x] old duplicate, empty and reserved node tags are repaired on load without
+        changing the active node id; refreshing a subscription does not treat
+        the nodes being replaced as collisions
+- [x] regressions cover Unicode duplicates, reserved tags and refresh naming;
+        the full race suite, `go vet`, `go build` and `git diff --check` pass.
+        Live-host TUN and real-sudo tests were not enabled
+
 ## v0.6.0 "Honesty + navigation"
 
 - [x] **F0 tabs with arrows, no more `:`

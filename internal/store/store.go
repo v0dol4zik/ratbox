@@ -111,6 +111,7 @@ func Load(path string) (*Store, error) {
 	if s.Version == 0 {
 		s.Version = currentVersion
 	}
+	s.repairNodeTags()
 	return s, nil
 }
 
@@ -162,18 +163,22 @@ func (s *Store) AddSubscription(name, subURL string, nodes []*model.Node) *Subsc
 	return sub
 }
 
-// ReplaceSubNodes removes all nodes of the subscription and appends new ones.
+// ReplaceSubNodes removes all nodes of the subscription and appends new ones,
+// assigning tags that are unique across both remaining and incoming nodes.
 func ReplaceSubNodes(s *Store, sub *Subscription, nodes []*model.Node) {
+	seen := reservedNodeTags()
 	kept := s.Nodes[:0]
 	for _, n := range s.Nodes {
 		if n.SubID != sub.ID {
 			kept = append(kept, n)
+			seen[n.Tag] = true
 		} else if n.ID == s.ActiveNodeID {
 			s.ActiveNodeID = ""
 		}
 	}
 	s.Nodes = kept
 	for _, n := range nodes {
+		n.Tag = uniqueNodeTag(n.Tag, seen)
 		n.ID = NewID()
 		n.SubID = sub.ID
 		s.Nodes = append(s.Nodes, n)
@@ -260,18 +265,46 @@ func (s *Store) SubName(id string) string {
 	return "manual"
 }
 
-// UniqueTag fixes duplicates so every node tag is a unique outbound tag.
+// UniqueTag returns a tag that cannot collide with nodes or generated
+// selector, urltest and direct outbounds.
 func (s *Store) UniqueTag(tag string) string {
-	seen := make(map[string]bool)
+	seen := reservedNodeTags()
 	for _, n := range s.Nodes {
 		seen[n.Tag] = true
 	}
+	return uniqueNodeTag(tag, seen)
+}
+
+// repairNodeTags makes stores written by older versions safe to load. The
+// generated config uses Node.Tag as the outbound tag, so duplicates and the
+// three tags reserved by BuildConfig prevent sing-box from starting.
+func (s *Store) repairNodeTags() {
+	seen := reservedNodeTags()
+	for _, n := range s.Nodes {
+		n.Tag = uniqueNodeTag(n.Tag, seen)
+	}
+}
+
+func reservedNodeTags() map[string]bool {
+	return map[string]bool{
+		"ratbox": true, // main selector
+		"auto":   true, // urltest group
+		"direct": true, // direct outbound
+	}
+}
+
+func uniqueNodeTag(tag string, seen map[string]bool) string {
+	if tag == "" {
+		tag = "node"
+	}
 	if !seen[tag] {
+		seen[tag] = true
 		return tag
 	}
 	for i := 2; ; i++ {
 		candidate := fmt.Sprintf("%s #%d", tag, i)
 		if !seen[candidate] {
+			seen[candidate] = true
 			return candidate
 		}
 	}
