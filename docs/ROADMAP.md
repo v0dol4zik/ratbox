@@ -5,6 +5,15 @@ here in the same commit.
 
 ## Unreleased
 
+### TUN authorization across core restarts
+
+- [x] after masked authorization, ratbox refreshes sudo's existing timestamp
+        non-interactively while TUN is enabled in the open app. Turning off TUN,
+        quitting, or a failed refresh stops renewal; ratbox never retains the
+        password or changes sudo policy
+- [x] tests use a mock sudo to cover refresh, cancellation and authorization
+        loss; live sudo was not used
+
 ### Strict, compatible imports
 
 - [x] VMess preserves `ps` and validates full integer ports; unknown TLS
@@ -73,6 +82,38 @@ here in the same commit.
 - [x] regressions cover Unicode duplicates, reserved tags and refresh naming;
         the full race suite, `go vet`, `go build` and `git diff --check` pass.
         Live-host TUN and real-sudo tests were not enabled
+
+### Adaptive TUI polish
+
+- [x] two-line responsive header, accented active tab, muted node metadata,
+        right-aligned latency and scroll context; endpoint is hidden below 90
+        columns and secondary chrome is compact below 65
+- [x] concise per-tab footer plus a full keyboard-help screen on `?`;
+        subscription traffic bars, level-only log coloring with following /
+        paused state, and one bordered input panel for links, names, settings
+        and masked sudo entry
+- [x] render regressions cover header/tab styling, scroll cursor visibility,
+        usage bars, logs, help and masked/long Unicode inputs; every tab is
+        checked at 60/80/120 columns. Full race suite, `go vet`, `go build`
+        and `git diff --check` pass; live-host TUN and real sudo remain opt-in
+
+### Quiet, isolated ping sweeps
+
+- [x] replace the per-row braille spinner with a static pending marker; the
+        footer shows live `done/total` progress without a success checkmark,
+        and results stay hidden until the whole sweep finishes. The blue
+        full-width cursor bar remains visible in the pending state
+- [x] restore all-node probe dispatch with a running core and keep the
+        throwaway no-TUN core path for stopped-core tests. Both paths report
+        progress as probes finish. Repeated `t`/`a`/`T` keys cannot overlap an
+        active sweep; stale or duplicate results are ignored, and a cancelled
+        sweep leaves the previous complete results intact
+- [x] regression tests cover running/stopped dispatch, partial-result hiding,
+        streamed progress, cursor rendering, repeated keys, stale and duplicate
+        messages, cancellation and temporary-core failure. Verified with the
+        full race suite, `go vet`, `go build`, and all seven private-namespace
+        TUN cases using sing-box 1.14.4; live-host TUN and real-sudo tests
+        were not enabled
 
 ## v0.6.0 "Honesty + navigation"
 

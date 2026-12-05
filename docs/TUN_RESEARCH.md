@@ -111,10 +111,14 @@ ratbox uses `sudo -n resolvectl` to configure DNS, `~.` and default-route on
 uncontrolled polkit prompts. No global resolv.conf or foreign interface is
 modified. Link removal on stop/crash removes link-scoped resolved settings.
 
-The existing masked sudo/setcap flow establishes sudo authorization; it may be
-requested again when sudo's normal timestamp expires. No password, helper,
-sudoers entry or polkit rule is installed. Missing tools/authorization/DNS cause
-an explicit startup failure; a failed post-start DNS setup stops the core.
+The masked sudo/setcap flow establishes sudo authorization. Ratbox refreshes
+the existing timestamp with bounded `sudo -n -v` while that TUN session is
+enabled, including core restarts. Refresh stops on failure, when TUN is
+disabled, or when ratbox exits. It never prompts in the background; a later
+start can ask again if sudo rejects the timestamp. No password, helper,
+sudoers entry or polkit rule is installed. Missing tools/authorization/DNS
+cause an explicit startup failure; a failed post-start DNS setup stops the
+core.
 
 The namespace test uses actual physical-uplink UDP DNS and proxy-carried HTTPS
 DNS with a private trusted test certificate. `sudo` and `resolvectl` are mocked

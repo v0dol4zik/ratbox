@@ -1,12 +1,40 @@
 package process
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRefreshSudoAuthorizationIsNonInteractive(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = -n ] && [ "$2" = -v ] || exit 2
+if IFS= read -r password; then exit 3; fi
+exit "${RATBOX_TEST_SUDO_STATUS}"
+`
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("RATBOX_TEST_SUDO_STATUS", "0")
+	if !RefreshSudoAuthorization(t.Context()) {
+		t.Fatal("valid authorization was not refreshed")
+	}
+	t.Setenv("RATBOX_TEST_SUDO_STATUS", "1")
+	if RefreshSudoAuthorization(t.Context()) {
+		t.Fatal("expired authorization was treated as valid")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	t.Setenv("RATBOX_TEST_SUDO_STATUS", "0")
+	if RefreshSudoAuthorization(ctx) {
+		t.Fatal("cancelled session refreshed authorization")
+	}
+}
 
 func TestRedirectPreflight(t *testing.T) {
 	dir := t.TempDir()

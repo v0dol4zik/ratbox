@@ -9,16 +9,19 @@ import (
 )
 
 var (
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	dimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	normalStyle   = lipgloss.NewStyle()
-	activeStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("220"))
-	errStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	okStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
-	warnStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	helpStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	headerStyle   = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("252"))
+	titleStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	dimStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	normalStyle    = lipgloss.NewStyle()
+	activeStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	selectedStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("220"))
+	errStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	okStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	warnStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	helpStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	softStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
+	headerStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	tabActiveStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252")).Background(lipgloss.Color(cursorRowBg))
+	panelStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(cursorRowBg)).Padding(0, 1)
 	// rowBarStyle highlights the active node row: a dark full-width bar so
 	// the connected server is findable at a glance while scanning latencies.
 	rowBarStyle = lipgloss.NewStyle().Background(lipgloss.Color(activeRowBg))
@@ -54,8 +57,28 @@ func maxInt(a, b int) int {
 	return b
 }
 
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func padLeft(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if width := lipgloss.Width(s); width < w {
+		return strings.Repeat(" ", w-width) + s
+	}
+	return TruncateVisible(s, w)
+}
+
 // TruncateVisible cuts a string considering double-width runes.
 func TruncateVisible(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
 	if lipgloss.Width(s) <= w {
 		return s
 	}
@@ -71,6 +94,30 @@ func TruncateVisible(s string, w int) string {
 		cw += rw
 	}
 	return b.String()
+}
+
+// tailVisible keeps the end of a long input next to the cursor.
+func tailVisible(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= w {
+		return s
+	}
+	if w == 1 {
+		return "…"
+	}
+	runes := []rune(s)
+	start, width := len(runes), 0
+	for i := len(runes) - 1; i >= 0; i-- {
+		rw := lipgloss.Width(string(runes[i]))
+		if width+rw > w-1 {
+			break
+		}
+		width += rw
+		start = i
+	}
+	return "…" + string(runes[start:])
 }
 
 func humanBytes(b int64) string {

@@ -19,9 +19,20 @@ var ErrTUNAdminRequired = errors.New("TUN setup requires sudo authorization")
 const tunDNSAddress = "172.28.123.2"
 
 func commandOutput(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	return commandOutputContext(context.Background(), name, args...)
+}
+
+func commandOutputContext(parent context.Context, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+// RefreshSudoAuthorization refreshes an existing sudo timestamp without ever
+// reading a password or running a privileged command.
+func RefreshSudoAuthorization(ctx context.Context) bool {
+	_, err := commandOutputContext(ctx, "sudo", "-n", "-v")
+	return err == nil
 }
 
 // Preflight before sing-box can touch its hardcoded shared nftables table.

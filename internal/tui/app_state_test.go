@@ -179,6 +179,60 @@ func TestPasswordCancelClearsInputAndAuthorization(t *testing.T) {
 	}
 }
 
+func TestSudoSessionSurvivesCoreOperationButEndsWhenTUNIsDisabled(t *testing.T) {
+	a := newStateTestApp(t)
+	if a.beginSudoSession() != nil {
+		t.Fatal("mixed mode started sudo refresh")
+	}
+	a.store.TunMode = true
+	seq := a.nextCoreOperation()
+	_, _ = a.Update(capsGrantedMsg{seq: seq})
+	ctx := a.sudoContext
+	if ctx == nil || a.beginSudoSession() != nil {
+		t.Fatal("authorization did not start exactly one sudo refresh session")
+	}
+	_ = a.startCoreCmd()
+	_, next := a.Update(sudoRefreshedMsg{ctx: ctx, ok: true})
+	if next == nil || a.sudoContext != ctx || a.inputActive {
+		t.Fatal("core restart invalidated the TUN sudo session")
+	}
+	a.toggleTun()
+	if ctx.Err() == nil || a.sudoContext != nil || next() != nil {
+		t.Fatal("disabling TUN did not cancel the pending sudo refresh")
+	}
+	_, next = a.Update(sudoRefreshedMsg{ctx: ctx, ok: true})
+	if next != nil || a.inputActive {
+		t.Fatal("stale refresh revived the old sudo session")
+	}
+}
+
+func TestExpiredSudoSessionDoesNotPromptInBackground(t *testing.T) {
+	a := newStateTestApp(t)
+	a.store.TunMode = true
+	_ = a.beginSudoSession()
+	ctx := a.sudoContext
+	_, next := a.Update(sudoRefreshedMsg{ctx: ctx})
+	if next != nil || a.sudoContext != nil || ctx.Err() == nil || a.inputActive {
+		t.Fatal("failed refresh must end the session without prompting")
+	}
+	a.coreSeq = 1
+	_, _ = a.Update(needSudoPromptMsg{binary: "sing-box", seq: 1})
+	if !a.inputActive || !a.inputMasked {
+		t.Fatal("a later TUN authorization request did not open the masked prompt")
+	}
+}
+
+func TestQuitCancelsSudoRefresh(t *testing.T) {
+	a := newStateTestApp(t)
+	a.store.TunMode = true
+	refresh := a.beginSudoSession()
+	ctx := a.sudoContext
+	_, _ = a.handleKey(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if ctx.Err() == nil || refresh() != nil {
+		t.Fatal("quit did not cancel the pending sudo refresh")
+	}
+}
+
 func TestDeepCopyNodesIsIndependent(t *testing.T) {
 	original := &model.Node{ID: "id", Tag: "before", Outbound: []byte(`{"type":"direct"}`)}
 	clones := deepCopyNodes([]*model.Node{original})

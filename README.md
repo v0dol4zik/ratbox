@@ -50,8 +50,11 @@ install -Dm755 sing-box ~/.local/bin/sing-box
 sudo setcap 'cap_net_admin,cap_net_raw=ep' ~/.local/bin/sing-box
 ```
 
-(The TUI can also grant this itself on the first TUN start through a masked
-sudo prompt — no password is ever stored.)
+The TUI can also grant this through a masked sudo prompt. Ratbox never saves
+the password. After authorization, it refreshes sudo's own cache without
+prompting while the app is open with TUN enabled, including across core
+restarts. If sudo does not allow caching or the authorization expires or is
+revoked, the next TUN start may ask again.
 
 Run `ratbox` (`~/.local/bin` must be in `PATH`):
 
@@ -60,7 +63,8 @@ Run `ratbox` (`~/.local/bin` must be in `PATH`):
 3. Enter — connect through that node; `s` — start/stop the core
 4. `m` — TUN (system-wide) mode, `y` — auto (fastest node)
 
-The footer always lists the keys of the current tab.
+The footer lists the primary keys of the current tab; `?` opens the full
+keyboard help.
 
 ## References
 

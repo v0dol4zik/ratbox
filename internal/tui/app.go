@@ -29,6 +29,7 @@ const (
 )
 
 const refreshInterval = time.Second
+const sudoRefreshInterval = 30 * time.Second
 
 type App struct {
 	store     *store.Store
@@ -58,9 +59,13 @@ type App struct {
 	testDone     int
 	testOk       int
 	testErr      string
-	testing      map[string]bool // tags in the running sweep: animated until all finish
-	spinFrame    int             // braille spinner frame, advanced by spinTickMsg
-	tempActive   bool            // a throwaway test core is in flight
+	testSeq      uint64          // identifies the current sweep; stale results are ignored
+	testing      map[string]bool // tags in the running sweep: results stay hidden until the whole sweep finishes
+	testResults  map[string]int
+	testContext  context.Context
+	testCancel   context.CancelFunc
+	tempTestSem  chan struct{} // serializes use of the temporary core's data directory
+	tempActive   bool          // a throwaway test core is in flight
 	traffic      clash.Traffic
 	rateDown     int64
 	rateUp       int64
@@ -70,10 +75,12 @@ type App struct {
 	fetchSeq uint64
 	fetchOps map[string]uint64
 
-	status    string
-	statusErr bool
+	status     string
+	statusErr  bool
+	helpActive bool
 
 	inputActive bool
+	inputTitle  string
 	inputPrompt string
 	inputBuf    string
 	inputMasked bool // hide characters (sudo password)
@@ -84,16 +91,18 @@ type App struct {
 	setIdx       int // settings cursor
 	sudoAttempts int
 	sudoBin      string
+	sudoContext  context.Context
+	sudoCancel   context.CancelFunc
 }
 
 func New(st *store.Store, mgr *process.Manager) *App {
 	return &App{
-		store:    st,
-		mgr:      mgr,
-		latency:  make(map[string]int),
-		dSem:     make(chan struct{}, 5),
-		testing:  make(map[string]bool),
-		fetchOps: make(map[string]uint64),
+		store:       st,
+		mgr:         mgr,
+		latency:     make(map[string]int),
+		dSem:        make(chan struct{}, 5),
+		tempTestSem: make(chan struct{}, 1),
+		fetchOps:    make(map[string]uint64),
 	}
 }
 
@@ -113,7 +122,9 @@ type delayMsg struct {
 	tag   string
 	ms    int
 	err   error
+	sweep uint64
 	epoch uint64
+	next  tea.Cmd // read the next result from the temporary core, when used
 }
 
 // subFetchedMsg carries fetched subscription nodes; all store mutations
@@ -146,8 +157,16 @@ type linkParsedMsg struct {
 // capsGrantedMsg: sudo setcap succeeded, the core may be started now.
 type capsGrantedMsg struct{ seq uint64 }
 
+type sudoRefreshedMsg struct {
+	ctx context.Context
+	ok  bool
+}
+
 // tempCoreMsg reports a failed throwaway test core bootstrap.
-type tempCoreMsg struct{ err error }
+type tempCoreMsg struct {
+	err   error
+	sweep uint64
+}
 
 // nodeSelectedMsg carries a finished live selector switch; the model
 // (store, active id) is mutated in Update, never in the Cmd goroutine.
@@ -165,8 +184,8 @@ var errCoreNotRunning = errors.New("core is not running")
 type opDoneMsg struct {
 	text  string
 	err   error
-	relog bool // refresh logs view
-	seq   uint64
+	relog bool   // refresh logs view
+	seq   uint64 // sudo/core operation, when non-zero
 }
 
 // needSudoPromptMsg asks the user for the sudo password inside the TUI.
@@ -178,18 +197,6 @@ type needSudoPromptMsg struct {
 type tunIngressMsg struct {
 	epoch uint64
 	err   error
-}
-
-// spinFrames animates the latency column while a sweep runs (braille
-// spinner, one frame per spinTickMsg).
-const spinFrames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-// spinTickMsg advances the spinner. The ticker self-stops as soon as no
-// sweep is in flight, so an abandoned animation cannot spin forever.
-type spinTickMsg struct{}
-
-func spinTickCmd() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinTickMsg{} })
 }
 
 func tunIngressCmd(api *clash.Client, epoch uint64) tea.Cmd {
@@ -354,7 +361,11 @@ func tryStartCore(mgr *process.Manager, opts process.StartOptions, tun bool) tea
 }
 
 func waitForClash(c *clash.Client, timeout time.Duration) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return waitForClashContext(context.Background(), c, timeout)
+}
+
+func waitForClashContext(parent context.Context, c *clash.Client, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	for {
 		if _, err := c.VersionContext(ctx); err == nil {
@@ -379,6 +390,8 @@ func (a *App) toggleTun() tea.Cmd {
 	state := "off"
 	if a.store.TunMode {
 		state = "on"
+	} else {
+		a.endSudoSession()
 	}
 	if a.mgr.Running() {
 		a.status = "tun " + state + " — restarting core…"
@@ -486,7 +499,7 @@ func (a *App) applySetting(idx int) tea.Cmd {
 func (a *App) editSetting(idx int) tea.Cmd {
 	switch idx {
 	case setMixedPort:
-		a.beginInput(fmt.Sprintf("mixed port [%d]: ", a.store.MixedPort), func(s string) tea.Cmd {
+		a.beginInput("Mixed port", fmt.Sprintf("mixed port [%d]: ", a.store.MixedPort), func(s string) tea.Cmd {
 			port, err := strconv.Atoi(strings.TrimSpace(s))
 			if err != nil || port < 1 || port > 65535 {
 				return func() tea.Msg {
@@ -516,7 +529,7 @@ func (a *App) editSetting(idx int) tea.Cmd {
 		if cur == "" {
 			cur = "(auto: sing-box from PATH)"
 		}
-		a.beginInput(fmt.Sprintf("core binary [%s]: ", cur), func(s string) tea.Cmd {
+		a.beginInput("Core binary", fmt.Sprintf("core binary [%s]: ", cur), func(s string) tea.Cmd {
 			s = strings.TrimSpace(s)
 			if s != "" {
 				if _, err := process.ResolveBinaryPath(s); err != nil {
@@ -573,8 +586,9 @@ type bestNodeMsg struct {
 	selection uint64
 }
 
-// pickBestNodeCmd delay-tests every node in parallel and selects the
-// fastest one. Runs after a cold start with no explicit selection.
+// pickBestNodeCmd delay-tests the active profile and returns a candidate.
+// The selector is changed later by selectBestNodeCmd in the normal selection
+// sequence, never from inside this probe worker.
 func (a *App) pickBestNodeCmd() tea.Cmd {
 	c, epoch := a.client, a.trafficEpoch
 	selection := a.selectSeq.Load()
@@ -622,58 +636,77 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 // tempTestCmd runs latency probes through a throwaway no-tun core started
 // just for the test: works with the main core stopped, never touches system
 // routes, dies right after collecting the results.
-func (a *App) tempTestCmd(tags []string) tea.Cmd {
+func (a *App) tempTestCmd(tags []string, sweep uint64) tea.Cmd {
 	nodes := deepCopyNodes(a.store.Nodes) // snapshots taken in Update
 	epoch := a.trafficEpoch
-	if tags == nil {
-		tags = make([]string, 0, len(nodes))
-		for _, n := range nodes {
-			tags = append(tags, n.Tag)
-		}
-	}
+	ctx, gate := a.testContext, a.tempTestSem
 	binary := a.store.CoreBinary
 	dataDir, _, err := store.DefaultDirs()
 	if err != nil {
-		return func() tea.Msg { return tempCoreMsg{err: err} }
+		return func() tea.Msg { return tempCoreMsg{err: err, sweep: sweep} }
 	}
-	testDir := filepath.Join(dataDir, "core-test")
-	return func() tea.Msg {
+	// A full buffer lets the worker finish and clean up even when the UI
+	// cancels the sweep and stops reading results.
+	results := make(chan delayMsg, len(tags))
+	return tea.Batch(func() tea.Msg {
+		defer close(results)
+		select {
+		case <-ctx.Done():
+			return nil
+		case gate <- struct{}{}:
+		}
+		defer func() { <-gate }()
+		if ctx.Err() != nil {
+			return nil
+		}
+		testDir := filepath.Join(dataDir, "core-test")
 		tm, err := process.NewTestManager(binary, testDir)
 		if err != nil {
-			return tempCoreMsg{err: err}
+			return tempCoreMsg{err: err, sweep: sweep}
 		}
 		if err := tm.Start(process.StartOptions{Nodes: nodes}); err != nil {
-			return tempCoreMsg{err: err}
+			return tempCoreMsg{err: err, sweep: sweep}
 		}
 		defer func() { _ = tm.Stop() }()
 		cc := clash.New(tm.Controller(), tm.Secret())
-		if !waitForClash(cc, 5*time.Second) {
-			return tempCoreMsg{err: errors.New("temporary core: clash api not responding")}
+		if !waitForClashContext(ctx, cc, 5*time.Second) {
+			return tempCoreMsg{err: errors.New("temporary core: clash api not responding"), sweep: sweep}
 		}
-		var (
-			sem  = make(chan struct{}, 5)
-			wg   sync.WaitGroup
-			mu   sync.Mutex
-			msgs tea.BatchMsg
-		)
-		for _, tag := range tags {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(tag string) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-				ms, err := cc.DelayContext(ctx, tag, 5*time.Second, clash.DefaultTestURL)
-				cancel()
-				mu.Lock()
-				defer mu.Unlock()
-				msgs = append(msgs, tea.Cmd(func() tea.Msg {
-					return delayMsg{tag: tag, ms: ms, err: err, epoch: epoch}
-				}))
-			}(tag)
+		probeTempCore(ctx, cc, tags, sweep, epoch, results)
+		return nil
+	}, nextDelayResult(results))
+}
+
+func nextDelayResult(results <-chan delayMsg) tea.Cmd {
+	return func() tea.Msg {
+		m, ok := <-results
+		if !ok {
+			return nil
 		}
-		wg.Wait()
-		return msgs
+		m.next = nextDelayResult(results)
+		return m
+	}
+}
+
+func probeTempCore(ctx context.Context, cc *clash.Client, tags []string, sweep, epoch uint64, results chan<- delayMsg) {
+	sem := make(chan struct{}, 5)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for _, tag := range tags {
+		select {
+		case <-ctx.Done():
+			return
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(tag string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			ms, err := cc.DelayContext(probeCtx, tag, 5*time.Second, clash.DefaultTestURL)
+			results <- delayMsg{tag: tag, ms: ms, err: err, sweep: sweep, epoch: epoch}
+		}(tag)
 	}
 }
 
@@ -800,22 +833,27 @@ func trafficTickCmd(app *App) tea.Cmd {
 	})
 }
 
-func delayCmd(app *App, tag string) tea.Cmd {
+func delayCmd(app *App, tag string, sweep uint64) tea.Cmd {
 	c, sem, epoch := app.client, app.dSem, app.trafficEpoch // snapshots: see trafficTickCmd
+	parent := app.testContext
 	return func() tea.Msg {
 		if c == nil {
-			return delayMsg{tag: tag, err: fmt.Errorf("core is not running"), epoch: epoch}
+			return delayMsg{tag: tag, err: errCoreNotRunning, sweep: sweep, epoch: epoch}
 		}
 		// at most 5 probes in flight: a full-strength volley trips over
 		// wifi aps and ISP rate-limits and paints every node dead
 		if sem != nil {
-			sem <- struct{}{}
+			select {
+			case <-parent.Done():
+				return nil
+			case sem <- struct{}{}:
+			}
 			defer func() { <-sem }()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 		defer cancel()
 		ms, err := c.DelayContext(ctx, tag, 5*time.Second, clash.DefaultTestURL)
-		return delayMsg{tag: tag, ms: ms, err: err, epoch: epoch}
+		return delayMsg{tag: tag, ms: ms, err: err, sweep: sweep, epoch: epoch}
 	}
 }
 
@@ -987,15 +1025,44 @@ func (a *App) resetClient() {
 	}
 }
 
+func (a *App) testInFlight() bool {
+	return len(a.testing) > 0 || a.tempActive
+}
+
+// beginTestSweep resets all result bookkeeping together. The sequence number
+// travels with every asynchronous result so an old sweep cannot complete or
+// overwrite a newer one.
+func (a *App) beginTestSweep(tags []string) uint64 {
+	a.cancelTestSweep()
+	a.testTotal = len(tags)
+	a.testContext, a.testCancel = context.WithCancel(context.Background())
+	a.testResults = make(map[string]int, len(tags))
+	a.testing = make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		a.testing[tag] = true
+	}
+	a.statusErr = false
+	return a.testSeq
+}
+
+func (a *App) cancelTestSweep() {
+	a.testSeq++
+	a.testTotal, a.testDone, a.testOk, a.testErr = 0, 0, 0, ""
+	a.clearTestSweep()
+}
+
+func (a *App) clearTestSweep() {
+	if a.testCancel != nil {
+		a.testCancel()
+	}
+	a.testContext, a.testCancel = nil, nil
+	a.testing, a.testResults = nil, nil
+	a.tempActive = false
+}
+
 // ---------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------
-
-func (a *App) cancelTestSweep() {
-	a.testTotal, a.testDone, a.testOk, a.testErr = 0, 0, 0, ""
-	a.testing = make(map[string]bool)
-	a.tempActive = false
-}
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	defer a.clampCursors()
@@ -1029,31 +1096,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, trafficTickCmd(a)
 
-	case spinTickMsg:
-		if len(a.testing) == 0 && !a.tempActive {
+	case delayMsg:
+		if m.epoch != a.trafficEpoch || m.sweep != a.testSeq || !a.testInFlight() || !a.testing[m.tag] {
 			return a, nil
 		}
-		a.spinFrame++
-		return a, spinTickCmd()
-
-	case delayMsg:
-		if m.epoch != a.trafficEpoch || !a.testing[m.tag] {
+		if _, received := a.testResults[m.tag]; received {
 			return a, nil
 		}
 		if m.err != nil {
-			a.latency[m.tag] = -1
+			a.testResults[m.tag] = -1
 			if a.testErr == "" {
 				a.testErr = m.err.Error() // first failure carries the cause
 			}
 		} else {
-			a.latency[m.tag] = m.ms
+			a.testResults[m.tag] = m.ms
 			a.testOk++
 		}
 		a.testDone++
 		if a.testDone >= a.testTotal {
-			a.tempActive = false
-			// the whole sweep finished: stop animating and reveal the results
-			a.testing = make(map[string]bool)
+			for tag, ms := range a.testResults {
+				a.latency[tag] = ms
+			}
+			a.clearTestSweep()
 			if a.testTotal == 1 {
 				if m.err != nil {
 					a.status, a.statusErr = m.tag+": "+errShort(m.err), true
@@ -1066,13 +1130,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				a.status, a.statusErr = fmt.Sprintf("tested %d: %d alive, %d dead", a.testTotal, a.testOk, a.testTotal-a.testOk), false
 			}
+			return a, nil
 		}
-		return a, nil
+		return a, m.next
 
 	case needSudoPromptMsg:
 		if m.seq != a.coreSeq {
 			return a, nil
 		}
+		a.endSudoSession()
 		a.starting = false
 		a.cancelTestSweep()
 		a.running = a.mgr.Running()
@@ -1299,8 +1365,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.restartCoreCmd()
 
 	case tempCoreMsg:
-		a.tempActive = false
-		a.testing = make(map[string]bool) // no delayMsg will ever arrive for this sweep
+		if m.sweep != a.testSeq || !a.tempActive {
+			return a, nil
+		}
+		a.cancelTestSweep()
 		a.status, a.statusErr = "test core: "+errShort(m.err), true
 		return a, nil
 
@@ -1309,7 +1377,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.status, a.statusErr = "TUN authorization granted — starting core…", false
-		return a, a.startCoreCmd()
+		return a, tea.Batch(a.startCoreCmd(), a.beginSudoSession())
+
+	case sudoRefreshedMsg:
+		if m.ctx != a.sudoContext {
+			return a, nil
+		}
+		if !m.ok {
+			a.endSudoSession()
+			return a, nil
+		}
+		return a, refreshSudoCmd(m.ctx, sudoRefreshInterval)
 
 	case nodeSelectedMsg:
 		if m.epoch != a.trafficEpoch || m.selection != a.selectSeq.Load() {
@@ -1412,9 +1490,25 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 	}
+	if a.helpActive {
+		switch normKey(k) {
+		case "esc", "?":
+			a.helpActive = false
+			return a, nil
+		case "q", "ctrl+c":
+			// Keep the global quit binding available from the help screen.
+		default:
+			return a, nil
+		}
+	}
 
 	switch normKey(k) {
+	case "?":
+		a.helpActive = true
+		return a, nil
 	case "q", "ctrl+c":
+		a.endSudoSession()
+		a.cancelTestSweep()
 		a.nextCoreOperation()
 		a.coreTxMu.Lock()
 		_ = a.mgr.Stop()
@@ -1504,50 +1598,47 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if len(a.store.Nodes) == 0 {
 				return a, nil
 			}
-			if a.tempActive {
+			if a.testInFlight() {
 				return a, nil
 			}
 			n := a.store.Nodes[a.nodeIdx]
-			a.testTotal, a.testDone, a.testOk, a.testErr = 1, 0, 0, ""
-			a.testing[n.Tag] = true // animated until the probe answers
+			sweep := a.beginTestSweep([]string{n.Tag})
 			if a.client == nil || !a.nodeInTunnel(n) {
 				// no core: probe through a throwaway no-tun instance
 				a.tempActive = true
 				a.status = "testing " + n.Tag + " (temporary core…)…"
-				return a, tea.Batch(a.tempTestCmd([]string{n.Tag}), spinTickCmd())
+				return a, a.tempTestCmd([]string{n.Tag}, sweep)
 			}
 			a.status = "testing " + n.Tag + "…"
-			return a, tea.Batch(delayCmd(a, n.Tag), spinTickCmd())
+			return a, delayCmd(a, n.Tag, sweep)
 		case "a", "T":
 			// "a" = test ALL without reaching for shift; "T" kept for
 			// muscle memory of older releases
 			if len(a.store.Nodes) == 0 {
 				return a, nil
 			}
-			if a.tempActive {
+			if a.testInFlight() {
 				return a, nil
 			}
+			tags := make([]string, 0, len(a.store.Nodes))
+			for _, n := range a.store.Nodes {
+				tags = append(tags, n.Tag)
+			}
+			sweep := a.beginTestSweep(tags)
 			if a.client == nil || (a.store.ActiveSubID != "" && a.store.Sub(a.store.ActiveSubID) != nil) {
 				// no core: probe through a throwaway no-tun instance
 				a.tempActive = true
 				a.status = "testing all nodes (temporary core…)…"
-				a.testTotal, a.testDone, a.testOk, a.testErr = len(a.store.Nodes), 0, 0, ""
-				for _, n := range a.store.Nodes {
-					a.testing[n.Tag] = true
-				}
-				return a, tea.Batch(a.tempTestCmd(nil), spinTickCmd())
+				return a, a.tempTestCmd(tags, sweep)
 			}
 			a.status = "testing all nodes…"
-			a.testTotal, a.testDone, a.testOk, a.testErr = len(a.store.Nodes), 0, 0, ""
 			var cmds []tea.Cmd
-			for _, n := range a.store.Nodes {
-				a.testing[n.Tag] = true
-				cmds = append(cmds, delayCmd(a, n.Tag))
+			for _, tag := range tags {
+				cmds = append(cmds, delayCmd(a, tag, sweep))
 			}
-			cmds = append(cmds, spinTickCmd())
 			return a, tea.Batch(cmds...)
 		case "n":
-			a.beginInput("share link or subscription url: ", a.linkParseCmd)
+			a.beginInput("Add node", "share link or subscription url: ", a.linkParseCmd)
 		case "d":
 			if len(a.store.Nodes) == 0 {
 				return a, nil
@@ -1599,7 +1690,7 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return a, a.restartCoreCmd()
 		case "a":
-			a.beginInput("subscription url or share link: ", func(s string) tea.Cmd {
+			a.beginInput("Add subscription", "subscription url or share link: ", func(s string) tea.Cmd {
 				if isHTTPURL(s) {
 					return a.subFetchCmd(s, true, "", "")
 				}
@@ -1636,7 +1727,7 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			sub := a.store.Subs[a.subIdx]
-			a.beginInput("new name ["+sub.Name+"]: ", func(newName string) tea.Cmd {
+			a.beginInput("Rename subscription", "new name ["+sub.Name+"]: ", func(newName string) tea.Cmd {
 				newName = strings.TrimSpace(newName)
 				if newName == "" || newName == sub.Name {
 					return func() tea.Msg { return opDoneMsg{text: sub.Name + " unchanged"} }
@@ -1686,7 +1777,7 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			seq := a.nextCoreOperation()
-			a.beginPasswordInput("sudo password (tun caps, esc to cancel): ", func(pw string) tea.Cmd {
+			a.beginPasswordInput("sudo password: ", func(pw string) tea.Cmd {
 				return a.sudoSetcapCmd(pw, bin, seq)
 			})
 		case "esc":
@@ -1713,9 +1804,10 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-func (a *App) beginInput(prompt string, submit func(string) tea.Cmd) {
+func (a *App) beginInput(title, prompt string, submit func(string) tea.Cmd) {
 	a.inputMasked = false
 	a.inputActive = true
+	a.inputTitle = title
 	a.inputPrompt = prompt
 	a.inputBuf = ""
 	a.inputSubmit = submit
@@ -1731,8 +1823,39 @@ func (a *App) saveStore() bool {
 
 // beginPasswordInput starts a hidden input used for sudo credentials.
 func (a *App) beginPasswordInput(prompt string, submit func(string) tea.Cmd) {
-	a.beginInput(prompt, submit)
+	a.beginInput("TUN authorization", prompt, submit)
 	a.inputMasked = true
+}
+
+// Keep the OS's timestamp alive only for this authorized TUN session. An
+// expired or revoked timestamp must be reacquired through the masked prompt
+// on demand, not from a background worker.
+func (a *App) beginSudoSession() tea.Cmd {
+	if !a.store.TunMode || a.sudoCancel != nil {
+		return nil
+	}
+	a.sudoContext, a.sudoCancel = context.WithCancel(context.Background())
+	return refreshSudoCmd(a.sudoContext, sudoRefreshInterval)
+}
+
+func (a *App) endSudoSession() {
+	if a.sudoCancel != nil {
+		a.sudoCancel()
+		a.sudoContext, a.sudoCancel = nil, nil
+	}
+}
+
+func refreshSudoCmd(ctx context.Context, interval time.Duration) tea.Cmd {
+	return func() tea.Msg {
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return sudoRefreshedMsg{ctx: ctx, ok: process.RefreshSudoAuthorization(ctx)}
+		}
+	}
 }
 
 // sudoSetcapCmd grants caps via sudo using the entered password and
@@ -1859,7 +1982,7 @@ func parseSubInput(raw string) (name, subURL string) {
 }
 
 func visibleLogLines(height int) int {
-	h := height - 6
+	h := height - 7
 	if h < 1 {
 		h = 1
 	}
