@@ -66,6 +66,42 @@ Run `ratbox` (`~/.local/bin` must be in `PATH`):
 The footer lists the primary keys of the current tab; `?` opens the full
 keyboard help.
 
+## CLI mode
+
+Running `ratbox` without a command still opens the TUI. The CLI uses the same
+store and node IDs:
+
+```sh
+ratbox status --json
+ratbox nodes
+ratbox subs
+ratbox add-node -                         # read a share link from stdin
+ratbox add-sub --name Example -           # read a subscription URL from stdin
+ratbox update-sub <subscription-id>
+ratbox test --json --all
+ratbox test <node-id>
+ratbox start <node-id>                    # leave this process running
+ratbox stop                               # request shutdown from another shell
+```
+
+Use `ratbox help` for syntax. Put `--json` before positional arguments; errors
+go to stderr. Use stdin for credentials so they are not passed in process
+arguments. Subscription refresh uses a previously registered device ID, if
+present; use the TUI if a provider requires a new registration.
+
+`start` runs a foreground HTTP/SOCKS proxy on the saved loopback port. It uses
+the current profile (including manual nodes); an explicit node overrides auto
+selection for this run only. Without an ID, it uses the saved auto mode or the
+saved node, falling back to the first node in the profile. The CLI never enables
+TUN, changes host routing, or invokes sudo. Ctrl+C or `ratbox stop` ends the
+session; `stop` does not control the TUI.
+
+Read commands work while another ratbox instance is open. `status` reports
+`busy` for a held lock with no ready CLI session; it cannot tell whether the
+TUI is connected. Close the TUI or stop the CLI session before imports or latency
+tests. `test` starts a separate temporary core for the active profile, reports
+all requested nodes in list order, and exits nonzero if any probe fails.
+
 ## References
 
 Projects and documentation studied while writing ratbox. ratbox is an

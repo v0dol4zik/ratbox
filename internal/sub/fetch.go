@@ -105,8 +105,13 @@ func Fetch(subURL string, timeout time.Duration, proxyURL, deviceID string) ([]*
 
 // FetchSub is Fetch with the subscription metadata attached.
 func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (*FetchResult, error) {
+	return FetchSubContext(context.Background(), subURL, timeout, proxyURL, deviceID)
+}
+
+// FetchSubContext bounds all request attempts and honors caller cancellation.
+func FetchSubContext(parent context.Context, subURL string, timeout time.Duration, proxyURL, deviceID string) (*FetchResult, error) {
 	subURL = strings.TrimSpace(subURL)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	defer transport.CloseIdleConnections()
@@ -118,7 +123,7 @@ func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (
 		}
 		transport.Proxy = http.ProxyURL(pu)
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: checkSubRedirect}
 	// Credentials in the url userinfo (https://user:pass@host/…) move to the
 	// Authorization header — the FlClash pattern; the request url keeps no
 	// userinfo so it never leaks into logs or errors.
@@ -156,6 +161,24 @@ func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (
 		lastErr = fmt.Errorf("subscription: no share links found")
 	}
 	return nil, lastErr
+}
+
+func checkSubRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	prev := via[len(via)-1].URL
+	if req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+		// net/http can forward custom headers across origins.
+		req.Header.Del("X-HWID")
+		req.Header.Del("Authorization")
+	}
+	if req.URL.Scheme != prev.Scheme || !strings.EqualFold(req.URL.Host, prev.Host) {
+		// The previous URL's path or query may contain a subscription token.
+		req.Header.Del("Referer")
+	}
+	return nil
 }
 
 // splitSubCredentials extracts user:pass@ from the url into a Basic auth

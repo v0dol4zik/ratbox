@@ -75,6 +75,14 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	m.cfg = cfg
 }
 
+// Done returns the completion signal for the current child. It is nil
+// before the first successful Start.
+func (m *Manager) Done() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.waitDone
+}
+
 // Running reports whether the core process is alive.
 func (m *Manager) Running() bool {
 	m.mu.Lock()

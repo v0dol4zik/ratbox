@@ -89,6 +89,16 @@ func DefaultPath() (string, error) {
 
 // Load opens (or creates) the store located at path.
 func Load(path string) (*Store, error) {
+	return load(path, true)
+}
+
+// ReadSnapshot reads an atomic store snapshot without creating a missing store.
+// It omits write-time repairs so legacy rows never display ephemeral IDs.
+func ReadSnapshot(path string) (*Store, error) {
+	return load(path, false)
+}
+
+func load(path string, writable bool) (*Store, error) {
 	s := &Store{path: path, Version: currentVersion, MixedPort: 12334}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -97,6 +107,9 @@ func Load(path string) (*Store, error) {
 			// at the next launch once nodes exist. Existing stores keep their
 			// own setting.
 			s.AutoStart = true
+			if !writable {
+				return s, nil
+			}
 			if err := s.Save(); err != nil {
 				return nil, err
 			}
@@ -114,12 +127,20 @@ func Load(path string) (*Store, error) {
 		s.Version = currentVersion
 	}
 	for _, sub := range s.Subs {
-		if sub != nil {
-			sub.Name = textutil.Safe(sub.Name)
+		if sub == nil {
+			return nil, fmt.Errorf("store: null subscription")
+		}
+		sub.Name = textutil.Safe(sub.Name)
+	}
+	for _, n := range s.Nodes {
+		if n == nil {
+			return nil, fmt.Errorf("store: null node")
 		}
 	}
-	s.repairNodeIDs()
-	s.repairNodeTags()
+	if writable {
+		s.repairNodeIDs()
+		s.repairNodeTags()
+	}
 	return s, nil
 }
 

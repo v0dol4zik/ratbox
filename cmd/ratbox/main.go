@@ -2,14 +2,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/v0dol4zik/ratbox/internal/cli"
 	"github.com/v0dol4zik/ratbox/internal/core/process"
 	"github.com/v0dol4zik/ratbox/internal/store"
 	"github.com/v0dol4zik/ratbox/internal/sub"
@@ -21,6 +24,10 @@ var version = "dev"
 func main() {
 	debug := flag.Bool("debug", false, "write a ratbox-debug.log file")
 	showVersion := flag.Bool("version", false, "print version")
+	flag.Usage = func() {
+		fmt.Fprint(flag.CommandLine.Output(), cli.Usage)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if *showVersion {
@@ -30,32 +37,32 @@ func main() {
 
 	sub.AppVersion = version // subscription User-Agent matches the real build
 
-	storePath, err := store.DefaultPath()
-	if err != nil {
-		fatal(err)
+	if flag.NArg() != 0 {
+		args := flag.Args()
+		ctx := context.Background()
+		// Only commands supervising children need to intercept signals.
+		// Keep Ctrl+C working normally when an import is waiting on stdin.
+		if args[0] == "start" || args[0] == "test" {
+			var cancel context.CancelFunc
+			ctx, cancel = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+			defer cancel()
+		}
+		if err := cli.Run(ctx, args, os.Stdin, os.Stdout); err != nil {
+			fatal(err)
+		}
+		return
 	}
+
 	dataDir, _, err := store.DefaultDirs()
 	if err != nil {
 		fatal(err)
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	storePath := filepath.Join(dataDir, "store.json")
+	lk, err := cli.Lock(dataDir)
+	if err != nil {
 		fatal(err)
 	}
-
-	// single instance: two ratbox processes would fight over the core
-	// (killOrphanCores of one murders the live core of the other)
-	lockPath := filepath.Join(dataDir, "ratbox.lock")
-	lk, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		fatal(fmt.Errorf("open instance lock: %w", err))
-	}
-	defer func() { _ = lk.Close() }()
-	if ferr := syscall.Flock(int(lk.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); ferr != nil {
-		fmt.Fprintln(os.Stderr, "ratbox: another instance is running —", lockPath)
-		os.Exit(1)
-	}
-	// lk stays open for the whole process lifetime: the kernel drops
-	// the lock when we exit, however we exit.
+	defer lk.Close()
 
 	st, err := store.Load(storePath)
 	if err != nil {

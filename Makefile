@@ -1,5 +1,5 @@
 BINARY := ratbox
-VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo dev)
+VERSION ?= 0.6.22-dev
 
 build:
 	go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/$(BINARY) ./cmd/ratbox

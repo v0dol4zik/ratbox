@@ -5,6 +5,19 @@ here in the same commit.
 
 ## Unreleased
 
+### Non-interactive CLI
+
+- [x] status and inventory, share-link and subscription imports, subscription
+        refresh, and scoped latency tests use the existing store and core;
+        commands support JSON output and credential input over stdin
+- [x] foreground start/stop runs only the local mixed proxy, with no TUN or
+        sudo. A private local socket controls CLI sessions; the shared lock
+        prevents conflicting writes and core launches alongside the TUI
+- [x] full race suite, vet and build pass. An isolated real-core smoke check
+        covered import and refresh, a failed refresh preserving saved nodes,
+        start/status/stop, port cleanup and a failed latency probe. The
+        installed client and live host TUN were not touched
+
 ### TUN authorization across core restarts
 
 - [x] after masked authorization, ratbox refreshes sudo's existing timestamp

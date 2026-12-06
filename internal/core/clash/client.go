@@ -89,11 +89,15 @@ func (c *Client) Proxies() (map[string]Proxy, error) {
 
 // Select switches the selector group to the given node.
 func (c *Client) Select(group, node string) error {
+	return c.SelectContext(context.Background(), group, node)
+}
+
+func (c *Client) SelectContext(ctx context.Context, group, node string) error {
 	body, err := json.Marshal(map[string]string{"name": node})
 	if err != nil {
 		return err
 	}
-	_, err = c.do(http.MethodPut, "/proxies/"+url.PathEscape(group), body)
+	_, err = c.doContext(ctx, http.MethodPut, "/proxies/"+url.PathEscape(group), body)
 	return err
 }
 
