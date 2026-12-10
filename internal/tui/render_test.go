@@ -109,7 +109,7 @@ func testKey(r rune) tea.KeyMsg {
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
 }
 
-func TestSweepPendingMarkerHidesResultsUntilDone(t *testing.T) {
+func TestSweepPendingMarkerHidesStaleResults(t *testing.T) {
 	a := testApp(testNodes(), "a")
 	a.width, a.height = 80, 12
 	a.nodeIdx = 1
@@ -128,24 +128,16 @@ func TestSweepPendingMarkerHidesResultsUntilDone(t *testing.T) {
 			t.Fatalf("pending state must keep the cursor bar full-width, got %d", lipgloss.Width(line))
 		}
 	}
-	// the sweep finished: pending markers are replaced by the results
-	a.testing = map[string]bool{}
-	out = a.renderNodes(10)
-	if !strings.Contains(out, "42") {
-		t.Fatal("latency results must appear once the whole sweep finished")
-	}
 }
 
 func TestDelaySweepCompletionClearsTesting(t *testing.T) {
 	a := testApp(testNodes(), "")
 	a.width = 60
+	a.latency["Alpha"], a.latency["Beta"] = 20, 33
 	sweep := a.beginTestSweep([]string{"Alpha", "Beta"})
 	a.status = "testing " + strings.Repeat("界", 100)
 	_, _ = a.Update(delayMsg{tag: "Alpha", ms: 42, sweep: sweep})
 	_, _ = a.Update(delayMsg{tag: "Alpha", ms: 999, sweep: sweep})
-	if len(a.testing) != 2 {
-		t.Fatal("partial results must not clear the pending markers")
-	}
 	footer := a.renderFooter()
 	if !strings.Contains(footer, "1/2") {
 		t.Fatalf("footer does not show live sweep progress: %q", footer)
@@ -153,8 +145,12 @@ func TestDelaySweepCompletionClearsTesting(t *testing.T) {
 	if strings.Contains(footer, "✓") {
 		t.Fatal("an unfinished sweep must not show a success checkmark")
 	}
-	if out := a.renderNodes(10); strings.Contains(out, "42") {
-		t.Fatal("a partial result leaked before the whole sweep finished")
+	lines := strings.Split(a.renderNodes(10), "\n")
+	if !strings.Contains(lines[1], "42 ms") || strings.Contains(lines[1], "…") || strings.Contains(lines[1], "20 ms") {
+		t.Fatalf("completed probe must show its fresh result: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "…") || strings.Contains(lines[2], "33 ms") {
+		t.Fatalf("unfinished probe must show only the pending marker: %q", lines[2])
 	}
 
 	_, _ = a.Update(delayMsg{tag: "Beta", ms: 12, sweep: sweep})
@@ -182,6 +178,9 @@ func TestCancelledSweepKeepsLastCompleteResults(t *testing.T) {
 	}
 	if a.latency["Alpha"] != 20 || len(a.latency) != 1 {
 		t.Fatalf("cancelled sweep published partial results: %v", a.latency)
+	}
+	if got := a.renderNodes(10); !strings.Contains(got, "20 ms") {
+		t.Fatalf("cancelled sweep did not restore the previous result: %q", got)
 	}
 }
 
@@ -214,7 +213,10 @@ func TestTemporaryCoreProbesStreamProgress(t *testing.T) {
 	}
 	_, next := a.Update(first)
 	if next == nil || !strings.Contains(a.renderFooter(), "1/2") || len(a.latency) != 0 {
-		t.Fatal("temporary-core sweep did not expose progress while holding back partial results")
+		t.Fatal("temporary-core sweep did not report progress without committing partial results")
+	}
+	if got := a.renderNodes(10); !strings.Contains(got, "42 ms") {
+		t.Fatalf("temporary-core probe result was not shown as soon as it arrived: %q", got)
 	}
 	close(unblock)
 	_, _ = a.Update(next())

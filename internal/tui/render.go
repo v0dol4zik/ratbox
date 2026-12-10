@@ -271,11 +271,15 @@ func (a *App) renderNodes(height int) string {
 			name = cleanTag(a.store.SubName(n.SubID) + "/" + n.Tag)
 		}
 		lat, latSt := "—", dimStyle
-		if _, sweeping := a.testing[n.Tag]; sweeping {
-			// No per-row animation: stale and partial verdicts stay hidden until
-			// the whole sweep finishes; live progress remains in the footer.
+		ms, tested := a.latency[n.Tag]
+		_, sweeping := a.testing[n.Tag]
+		if sweeping {
+			// Pending nodes must not fall back to their previous results.
+			ms, tested = a.testResults[n.Tag]
+		}
+		if sweeping && !tested {
 			lat = "…"
-		} else if ms, ok := a.latency[n.Tag]; ok {
+		} else if tested {
 			if ms < 0 {
 				lat, latSt = "✗", errStyle // dead node
 			} else {
@@ -331,9 +335,7 @@ func (a *App) renderNodes(height int) string {
 		nameStyle := lipgloss.NewStyle().Bold(true).Foreground(fg).Background(barStyle.GetBackground())
 		mutedBarStyle := softStyle.Background(barStyle.GetBackground())
 		latStyle := latSt.Background(barStyle.GetBackground())
-		_, tested := a.latency[n.Tag]
-		_, sweeping := a.testing[n.Tag]
-		if !tested || sweeping {
+		if !tested {
 			latStyle = mutedBarStyle
 		}
 		cell := func(plain string, w int, st lipgloss.Style) string {

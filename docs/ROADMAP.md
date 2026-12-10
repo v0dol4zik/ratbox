@@ -5,6 +5,14 @@ here in the same commit.
 
 ## Unreleased
 
+### Live latency results
+
+- [x] show each probe result as it arrives, alongside footer progress. Nodes
+        still waiting show a pending marker instead of their old latency; a
+        cancelled sweep restores the previous completed results
+- [x] TUI regressions cover live results, pending rows, duplicate responses,
+        cancellation and results streamed from the temporary core
+
 ### Non-interactive CLI
 
 - [x] status and inventory, share-link and subscription imports, subscription
