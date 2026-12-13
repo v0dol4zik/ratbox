@@ -443,7 +443,7 @@ func TestTrafficUsageBar(t *testing.T) {
 	if got := trafficUsageBar(150, 100, 10); got != "██████████" {
 		t.Fatalf("over-limit bar must be capped: %q", got)
 	}
-	view := subMetaView(&store.Subscription{TrafficTotal: 100, UploadTotal: 40, DownloadTotal: 10})
+	view, _ := subQuota(&store.Subscription{TrafficTotal: 100, UploadTotal: 40, DownloadTotal: 10}, 10)
 	if !strings.Contains(view, "[█████░░░░░]") {
 		t.Fatalf("subscription metadata has no traffic bar: %q", view)
 	}

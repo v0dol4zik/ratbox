@@ -42,13 +42,17 @@ func (a *App) View() string {
 	rule := dimStyle.Render(strings.Repeat("─", a.width))
 	// For terminals too short for all the chrome, keep the body and footer.
 	if a.height > 0 && a.height < 4+a.footerHeight()+1 {
-		return body + "\n" + a.renderFooter()
+		all := strings.Split(body+"\n"+a.renderFooter(), "\n")
+		return strings.Join(all[max(0, len(all)-a.height):], "\n")
 	}
 	return strings.Join([]string{a.renderHeader(), a.renderTabs(), rule, body, a.renderFooter()}, "\n")
 }
 
 func (a *App) bodyHeight() int {
-	return maxInt(1, a.height-4-a.footerHeight())
+	if a.height < 5+a.footerHeight() {
+		return max(1, a.height-a.footerHeight())
+	}
+	return max(1, a.height-4-a.footerHeight())
 }
 
 type headerSegment struct {
@@ -120,6 +124,8 @@ func (a *App) renderHeader() string {
 	target := "No node selected"
 	liveTag, liveAuto := a.liveTarget()
 	switch {
+	case a.running && a.selectorStale:
+		target = "Selector unavailable"
 	case liveAuto && liveTag != "":
 		target = "Auto → " + cleanTag(liveTag)
 	case liveTag != "":
@@ -173,7 +179,7 @@ func (a *App) renderHeader() string {
 
 // liveTarget reports the selector target, not a connectivity verdict.
 func (a *App) liveTarget() (tag string, auto bool) {
-	if !a.running || a.starting {
+	if !a.running || a.starting || a.selectorStale {
 		return "", false
 	}
 	if a.selectorNow != "" {
@@ -304,7 +310,7 @@ func cursorMark(cursor bool) string {
 
 func (a *App) renderNodes(height int) string {
 	if len(a.store.Nodes) == 0 {
-		return titleStyle.Render(TruncateVisible("No nodes yet", a.renderWidth()))
+		return titleStyle.Render(TruncateVisible("No nodes yet · n add link", a.renderWidth()))
 	}
 	width, count := a.renderWidth(), len(a.store.Nodes)
 	cursorIdx := maxInt(0, minInt(a.nodeIdx, count-1))
@@ -353,6 +359,9 @@ func (a *App) renderNodes(height int) string {
 		position := fmt.Sprintf("%d nodes", count)
 		if end-offset != count {
 			position = fmt.Sprintf("%d–%d of %d nodes", offset+1, end, count)
+		}
+		if n := a.store.Nodes[cursorIdx]; detailsW == 0 && n.SubID != "" {
+			position += " · " + textutil.Safe(a.store.SubName(n.SubID))
 		}
 		lines = append(lines, dimStyle.Render(TruncateVisible(position, width)))
 	}
@@ -483,13 +492,6 @@ func (a *App) renderSubs(height int) string {
 	return strings.Join(lines, "\n")
 }
 
-// subMetaView renders the provider-side account state (subscription-userinfo
-// header): used traffic and the expiry date, dim by default, warn near the
-// end, error once expired.
-func subMetaView(s *store.Subscription) string {
-	return subMetaViewBar(s, 10)
-}
-
 func trafficUsageBar(used, total int64, width int) string {
 	if width <= 0 {
 		return ""
@@ -500,20 +502,6 @@ func trafficUsageBar(used, total int64, width int) string {
 	}
 	filled = maxInt(0, minInt(width, filled))
 	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
-}
-
-func subMetaViewBar(s *store.Subscription, barWidth int) string {
-	var parts []string
-	if quota, style := subQuota(s, barWidth); quota != "" {
-		parts = append(parts, style.Render(quota))
-	}
-	if expiry, style := subExpiry(s); expiry != "" {
-		parts = append(parts, style.Render(expiry))
-	}
-	if s.LastUpdateUnix > 0 {
-		parts = append(parts, dimStyle.Render("upd "+humanAgo(time.Unix(s.LastUpdateUnix, 0))))
-	}
-	return strings.Join(parts, " ")
 }
 
 func subQuota(s *store.Subscription, barWidth int) (string, lipgloss.Style) {
@@ -591,19 +579,19 @@ func logRows(height int) int {
 	return maxInt(1, height-1)
 }
 
-func (a *App) logStart(maxOff int) int {
+func (a *App) logStart(maxOff int, base uint64) int {
 	if !a.logPaused {
 		return maxOff
 	}
-	return maxInt(0, minInt(a.logOffset, maxOff))
+	return maxInt(0, minInt(a.logOffset+int(a.logBase)-int(base), maxOff))
 }
 
 func (a *App) renderLogs(height int) string {
 	width := a.renderWidth()
-	lines := a.mgr.Logs()
+	lines, base := a.mgr.LogWindow()
 	logHeight := logRows(height)
 	maxOff := maxInt(0, len(lines)-logHeight)
-	off := a.logStart(maxOff)
+	off := a.logStart(maxOff, base)
 	end := minInt(len(lines), off+logHeight)
 	state, stateStyle := "Following", dimStyle
 	if a.logPaused {
@@ -648,19 +636,19 @@ func (a *App) renderInputDialog() string {
 	if title == "" {
 		title = "Input"
 	}
-	shown := a.inputBuf
-	if a.inputMasked {
+	shown := textutil.Safe(a.inputBuf)
+	if a.inputMasked || strings.Contains(a.inputBuf, "://") {
 		shown = strings.Repeat("*", len([]rune(a.inputBuf)))
 	}
 	input := "> " + tailVisible(shown, maxInt(1, contentW-3)) + "▏"
 	content := titleStyle.Render(TruncateVisible(title, contentW)) + "\n" +
-		dimStyle.Render(TruncateVisible(a.inputPrompt, contentW)) + "\n" +
+		dimStyle.Render(TruncateVisible(textutil.Safe(a.inputPrompt), contentW)) + "\n" +
 		normalStyle.Render(input) + "\n" +
 		helpStyle.Render(TruncateVisible("enter confirm · esc cancel", contentW))
 	return panelStyle.Width(contentW).MaxWidth(outer).Render(content)
 }
 
-func (a *App) renderHelp(height int) string {
+func (a *App) helpLines(height int) []string {
 	width := a.width
 	if width <= 0 {
 		width = 80
@@ -705,10 +693,18 @@ func (a *App) renderHelp(height int) string {
 		}
 		lines = compact
 	}
-	if height > 0 && len(lines) > height {
-		lines = lines[:height]
-	}
-	return strings.Join(lines, "\n")
+	return lines
+}
+
+func (a *App) maxHelpOffset() int {
+	h := a.bodyHeight()
+	return max(0, len(a.helpLines(h))-h)
+}
+
+func (a *App) renderHelp(height int) string {
+	lines := a.helpLines(height)
+	start := min(a.helpOffset, max(0, len(lines)-height))
+	return strings.Join(lines[start:min(len(lines), start+height)], "\n")
 }
 
 func (a *App) renderFooter() string {
@@ -720,7 +716,7 @@ func (a *App) renderFooter() string {
 		return "\n" + a.renderInputDialog()
 	}
 	if a.helpActive {
-		return "\n " + titleStyle.Render("Keyboard help") + "\n" + helpStyle.Render(" esc/? close help")
+		return "\n " + titleStyle.Render("Keyboard help") + "\n" + helpStyle.Render(TruncateVisible(" j/k scroll · esc/? close help", width))
 	}
 	var keys string
 	switch a.view {
@@ -752,6 +748,12 @@ func (a *App) renderFooter() string {
 		// Pending work is not a success: show progress without a completion mark.
 		text := fmt.Sprintf("%d/%d · %s", a.testDone, a.testTotal, textutil.Safe(a.status))
 		status = warnStyle.Render(" … ") + normalStyle.Render(TruncateVisible(text, width-3))
+	} else if a.starting || len(a.fetchOps) > 0 {
+		text := a.status
+		if text == "" {
+			text = "updating subscriptions…"
+		}
+		status = warnStyle.Render(" … ") + normalStyle.Render(TruncateVisible(textutil.Safe(text), width-3))
 	} else if a.status != "" {
 		if a.statusErr {
 			status = errStyle.Render(" ! ") + errStyle.Render(TruncateVisible(textutil.Safe(a.status), width-3))

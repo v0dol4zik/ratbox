@@ -25,7 +25,7 @@ var (
 
 func rowCell(s string, style lipgloss.Style, cursor bool) string {
 	if cursor {
-		style = style.Background(cursorColor).ColorWhitespace(true)
+		style = style.Background(cursorColor)
 	}
 	return style.Render(s)
 }

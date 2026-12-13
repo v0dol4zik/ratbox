@@ -5,6 +5,33 @@ here in the same commit.
 
 ## Unreleased
 
+### Audit follow-up
+
+- [x] Apply port, core binary and profile changes on the next launch. Cancel
+      superseded starts and probes. Check readiness against child exit, drain
+      bounded log lines and remove generated configs after the child exits.
+- [x] Use the active profile for manual selection and latency tests. Limit the
+      initial sweep to ten commands and refill as results arrive. Clear stale
+      selector state and keep paused logs anchored as the buffer rotates.
+- [x] Save device registration before retry. Cancel stale subscription requests
+      on clear or delete. Validate imported nodes with the available core,
+      match duplicate outbounds by name first and retain latency by node ID.
+      Renames and identical refreshes keep the running session.
+- [x] Restore in-memory collections on write failure. For a failed import
+      restart, restore the previous collection and try starting it once if
+      no later save or core operation superseded that import.
+- [x] Correct link decoding, port validation, TUIC SNI and Clash transports.
+      Reject unconvertible Hysteria2 certificate pins. Hide link input and
+      keep reflected HTTP errors and provider details out of diagnostics.
+- [x] Run `python3 e2e/terminal.py` after `make build` for a temporary-store
+      terminal smoke test covering short help, navigation, input and quit.
+
+
+Verification used sing-box 1.14.4, temporary data and synthetic endpoints.
+The full Go race suite passed, including all seven TUN namespace scenarios.
+The terminal smoke test, vet, build, Staticcheck and deadcode also passed.
+Host TUN, real sudo and live subscription requests were skipped.
+
 ### Faster latency checks
 
 - [x] TUI and CLI request one HTTPS delay test per node with a three-second
@@ -518,24 +545,22 @@ routing leftovers are not generally harmless. See v0.6.6 above.
 ## v0.7.0 "Order"
 
 - [x] P2.1 single-instance lock (flock) — done in v0.6.2
-- [ ] P2.2 duplicate subscription urls -> offer update instead
-- [ ] P2.3 rewrite footer hints (four tabs, arrows, no lying)
-- [ ] P2.4 User-Agent from main.version instead of hardcoded "ratbox/0.1"
-        (partially done in v0.6.13: subscription fetch; any future
-        rule-set downloads need the same wiring)
-- [ ] P2.5 unify log height calc (G misses one line)
+- [x] P2.2 duplicate URLs point to the existing subscription update command
+- [x] P2.3 tab-specific footer hints and scrollable keyboard help
+- [x] P2.4 subscription User-Agent uses the build version
+- [x] P2.5 log navigation and rendering share the same visible height
 - [x] P2.6 (obsolete with the `:` removal) — case ":" without return
 - [x] P2.7 clean latency map of removed nodes — done in v0.6.3
-- [ ] P2.8 dead code: NodesOfSub, Manager.String, fake retry loop in startCoreCmd
-- [ ] unit tests: normKey, padRight, killOrphanCores, ReplaceSubNodes
-- [ ] move the e2e harness from /tmp into e2e/ in the repo
+- [x] P2.8 remove unused wrappers and exercise `NodesOfSub` through refresh
+- [x] Cover key normalization, row padding, child matching and duplicate IDs
+- [x] Keep a reproducible terminal smoke test in `e2e/`
 
 ## v0.8.0 "Convenience"
 
-- [ ] F1 rename subscription with the `r` hotkey in the subs tab
-- [ ] F2 g/G top/end navigation in the nodes list (logs already have it)
-- [ ] F3 auto-update subscriptions (interval + on start, via the service
-        channel, failures are silent)
+- [x] F1 rename subscriptions with `r` on the Subs tab
+- [x] F2 `g`/`G` navigation in Nodes, Logs and help
+- [x] F3 check subscription age on startup and hourly. At most four fetches
+      run at once. The direct service channel is used when available.
 
 ## v1.0.0
 
@@ -543,7 +568,15 @@ routing leftovers are not generally harmless. See v0.6.6 above.
 
 ## Known limitations (documented honestly, not fixed)
 
-- one ratbox per machine until the instance lock lands
+- A single instance lock covers one data directory. The shared sing-box
+  nftables table can still race with a different client starting after
+  preflight. Never flush a foreign table.
+- Forced termination can leave a separate core and config behind. CLI status
+  detects an exact matching sing-box command with a generated config on disk.
+  The next launch with that same config path attempts recovery.
+- Local ports are probed before launch. A concurrent bind can still win.
+- An unusually long data directory can exceed the Linux Unix socket path
+  limit. The CLI reports this before starting the core.
 - Go strings cannot be reliably zeroized (the sudo inputBuf);
   the byte buffers are wiped, the string copy is a documented tradeoff
 - terminals do not report Caps Lock; normKey handles it except g/G and T

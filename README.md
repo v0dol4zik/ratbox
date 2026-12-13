@@ -59,12 +59,24 @@ revoked, the next TUN start may ask again.
 Run `ratbox` (`~/.local/bin` must be in `PATH`):
 
 1. `2` → `a` — add a subscription url or a share link, Enter
-2. `1` → `a` — test all nodes (`t` — the node under the cursor)
+2. `1` → `a` — test the current profile (`t` — the node under the cursor)
 3. Enter — connect through that node; `s` — start/stop the core
 4. `m` — TUN (system-wide) mode, `y` — auto (fastest node)
 
-The footer lists the primary keys of the current tab; `?` opens the full
-keyboard help.
+Use `?` for keyboard help, `j`/`k` to scroll and `g`/`G` to jump to either end.
+Enter on a node overrides Auto for this run. On the Subs tab, Enter pins or
+unpins a profile. Manual nodes belong to every profile.
+
+Each latency check asks sing-box to make one HTTPS request through the node.
+Up to ten probes run at once, each with a three-second timeout. A failed
+probe means that this request failed. The result depends on the test site too.
+
+The TUI checks for subscriptions older than 24 hours at startup and once an
+hour while open. Use `u` in Subs to refresh manually. Changes to names alone
+keep the current tunnel running. If the core is installed, ratbox runs
+`sing-box check` on imported nodes before saving. Hysteria2 certificate
+fingerprints (`pinSHA256`) require a different pin format from sing-box and
+are rejected during import.
 
 ## CLI mode
 
@@ -98,7 +110,9 @@ session; `stop` does not control the TUI.
 
 Read commands work while another ratbox instance is open. `status` reports
 `busy` for a held lock with no ready CLI session; it cannot tell whether the
-TUI is connected. Close the TUI or stop the CLI session before imports or latency
+TUI is connected. `orphaned` means a matching sing-box command was found
+without a supervisor lock. The next start using the same core directory
+attempts cleanup. Close the TUI or stop the CLI session before imports or latency
 tests. `test` starts a separate temporary core for the active profile, reports
 all requested nodes in list order, and exits nonzero if any probe fails.
 

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -44,7 +45,7 @@ func TestLegacyDeviceIDIsNotSentWithoutDemand(t *testing.T) {
 	var deviceID atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		deviceID.Store(r.Header.Get("X-HWID"))
-		_, _ = w.Write([]byte("vless://uuid@1.2.3.4:443?type=tcp&security=tls#Node"))
+		_, _ = w.Write([]byte("vless://00000000-0000-4000-8000-000000000001@example.test:443?type=tcp&security=tls#Node"))
 	}))
 	defer srv.Close()
 	a := newStateTestApp(t)
@@ -66,7 +67,7 @@ func TestDeviceIDRetryScopesMigrationAndPreservesAuto(t *testing.T) {
 			var deviceID atomic.Value
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				deviceID.Store(r.Header.Get("X-HWID"))
-				_, _ = w.Write([]byte("vless://uuid@1.2.3.4:443?type=tcp&security=tls#Node"))
+				_, _ = w.Write([]byte("vless://00000000-0000-4000-8000-000000000001@example.test:443?type=tcp&security=tls#Node"))
 			}))
 			defer srv.Close()
 			a := newStateTestApp(t)
@@ -126,7 +127,7 @@ func TestErrShortKeepsUTF8(t *testing.T) {
 func TestInvalidPartialRefreshKeepsLastGoodNodes(t *testing.T) {
 	badVMess := base64.StdEncoding.EncodeToString([]byte(`{"add":"example.test","port":70000,"id":"uuid"}`))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("vless://uuid@1.2.3.4:443?type=tcp&security=tls#New\nvmess://" + badVMess))
+		_, _ = w.Write([]byte("vless://00000000-0000-4000-8000-000000000001@example.test:443?type=tcp&security=tls#New\nvmess://" + badVMess))
 	}))
 	defer srv.Close()
 	a := newStateTestApp(t)
@@ -274,7 +275,7 @@ func TestWaitForClashUsesOverallDeadline(t *testing.T) {
 	}))
 	defer srv.Close()
 	started := time.Now()
-	if waitForClash(clash.New(srv.URL, ""), 60*time.Millisecond) {
+	if waitForClashContext(context.Background(), clash.New(srv.URL, ""), 60*time.Millisecond, nil) {
 		t.Fatal("hanging API reported ready")
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
@@ -341,6 +342,10 @@ func TestSubscriptionTunnelScope(t *testing.T) {
 		t.Fatal("all-subscriptions mode must include every subscription")
 	}
 	a.store.ActiveSubID = "selected"
+	if !a.subscriptionAffectsTunnel("other") {
+		t.Fatal("missing profile must fall back to all nodes")
+	}
+	a.store.Subs = []*store.Subscription{{ID: "selected"}}
 	if !a.subscriptionAffectsTunnel("selected") {
 		t.Fatal("active subscription must affect the tunnel")
 	}

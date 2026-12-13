@@ -33,6 +33,12 @@ func TestNodesEqualIgnoresTags(t *testing.T) {
 }
 
 func TestSubMetaView(t *testing.T) {
+	subMetaView := func(s *store.Subscription) string {
+		a := testApp(nil, "")
+		a.width = 110
+		a.store.Subs = []*store.Subscription{s}
+		return a.renderSubs(4)
+	}
 	fresh := &store.Subscription{TrafficTotal: 100 << 20, UploadTotal: 25 << 20, DownloadTotal: 25 << 20,
 		ExpireUnix: time.Now().Add(30 * 24 * time.Hour).Unix(), LastUpdateUnix: time.Now().Add(-2 * time.Hour).Unix()}
 	view := subMetaView(fresh)

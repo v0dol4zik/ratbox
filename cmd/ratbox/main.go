@@ -53,11 +53,11 @@ func main() {
 		return
 	}
 
-	dataDir, _, err := store.DefaultDirs()
+	storePath, err := store.DefaultPath()
 	if err != nil {
 		fatal(err)
 	}
-	storePath := filepath.Join(dataDir, "store.json")
+	dataDir := filepath.Dir(storePath)
 	lk, err := cli.Lock(dataDir)
 	if err != nil {
 		fatal(err)
@@ -90,12 +90,14 @@ func main() {
 		}
 	}
 
-	p := tea.NewProgram(tui.New(st, mgr), progOpts...)
-	if _, err := p.Run(); err != nil {
-		_ = mgr.Stop()
+	app := tui.New(st, mgr)
+	p := tea.NewProgram(app, progOpts...)
+	_, runErr := p.Run()
+	stopErr := app.Shutdown()
+	if err := runErr; err != nil {
 		fatal(fmt.Errorf("tui: %w", err))
 	}
-	if err := mgr.Stop(); err != nil {
+	if err := stopErr; err != nil {
 		fatal(err)
 	}
 }
