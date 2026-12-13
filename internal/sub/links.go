@@ -4,6 +4,7 @@ package sub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -18,6 +19,9 @@ func ParseLink(raw string) (*model.Node, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
+		u, err = parsePortListURL(raw)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("parse uri: invalid share link")
 	}
 	var (
@@ -30,11 +34,8 @@ func ParseLink(raw string) (*model.Node, error) {
 		outbound, err = parseVLESS(u)
 		proto = "vless"
 	case "vmess":
-		outbound, err = parseVMess(raw)
+		outbound, err = parseVMess(raw, &name)
 		proto = "vmess"
-		if err == nil {
-			name = vmessName(raw)
-		}
 	case "ss":
 		outbound, err = parseShadowsocksLink(u)
 		proto = "shadowsocks"
@@ -53,7 +54,7 @@ func ParseLink(raw string) (*model.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	tag := SafeText(decodeFragment(u.Fragment))
+	tag := SafeText(strings.TrimSpace(u.Fragment))
 	if tag == "" {
 		tag = SafeText(name)
 	}
@@ -67,29 +68,45 @@ func ParseLink(raw string) (*model.Node, error) {
 	return &model.Node{Tag: tag, Protocol: proto, Outbound: data}, nil
 }
 
-func vmessName(raw string) string {
-	payload := strings.TrimPrefix(strings.TrimSpace(raw), "vmess://")
-	decoded, err := base64Decode(payload)
+// net/url accepts only a single numeric port. Move Hysteria's list
+// into the existing mport path without decoding the rest of the URI twice.
+func parsePortListURL(raw string) (*url.URL, error) {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok || (!strings.EqualFold(scheme, "hy2") && !strings.EqualFold(scheme, "hysteria2")) {
+		return nil, fmt.Errorf("invalid URL")
+	}
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	i := strings.LastIndexByte(rest[:end], ':')
+	if i < 0 || !strings.ContainsAny(rest[i+1:end], ",-") {
+		return nil, fmt.Errorf("invalid ports")
+	}
+	ports := rest[i+1 : end]
+	first := strings.FieldsFunc(ports, func(r rune) bool { return r == '-' || r == ',' })
+	if len(first) == 0 {
+		return nil, fmt.Errorf("missing ports")
+	}
+	u, err := url.Parse(scheme + "://" + rest[:i+1] + first[0] + rest[end:])
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	var meta struct {
-		PS string `json:"ps"`
-	}
-	if err := json.Unmarshal(decoded, &meta); err != nil {
-		return ""
-	}
-	return meta.PS
+	q := u.Query()
+	q.Set("mport", ports)
+	u.RawQuery = q.Encode()
+	return u, nil
 }
 
-func decodeFragment(f string) string {
-	if f == "" {
+func userInfo(user *url.Userinfo) string {
+	if user == nil {
 		return ""
 	}
-	if s, err := url.QueryUnescape(f); err == nil {
-		return strings.TrimSpace(s)
+	value := user.Username()
+	if pass, ok := user.Password(); ok {
+		value += ":" + pass
 	}
-	return f
+	return value
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +117,7 @@ func parseVLESS(u *url.URL) (map[string]any, error) {
 	if u.User == nil || u.User.String() == "" {
 		return nil, fmt.Errorf("vless: missing uuid")
 	}
-	uuid := u.User.String()
+	uuid := u.User.Username()
 	host, port, err := splitHostPort(u.Host)
 	if err != nil {
 		return nil, fmt.Errorf("vless: %w", err)
@@ -117,7 +134,7 @@ func parseVLESS(u *url.URL) (map[string]any, error) {
 	if flow := q.Get("flow"); flow != "" {
 		out["flow"] = flow
 	}
-	tls, tlsErr := buildTLS(q, false)
+	tls, tlsErr := buildTLS(q)
 	if tlsErr != nil {
 		return nil, tlsErr
 	}
@@ -156,8 +173,8 @@ type vmessJSON struct {
 	Fp   string `json:"fp"`
 }
 
-func parseVMess(raw string) (map[string]any, error) {
-	payload := strings.TrimPrefix(strings.TrimSpace(raw), "vmess://")
+func parseVMess(raw string, name *string) (map[string]any, error) {
+	payload, _, _ := strings.Cut(raw[len("vmess://"):], "#")
 	decoded, err := base64Decode(payload)
 	if err != nil {
 		return nil, fmt.Errorf("vmess: invalid base64: %w", err)
@@ -166,6 +183,7 @@ func parseVMess(raw string) (map[string]any, error) {
 	if err := json.Unmarshal(decoded, &v); err != nil {
 		return nil, fmt.Errorf("vmess: invalid json payload: %w", err)
 	}
+	*name = v.Ps
 	if v.Add == "" || v.ID == "" {
 		return nil, fmt.Errorf("vmess: missing address or uuid")
 	}
@@ -189,11 +207,12 @@ func parseVMess(raw string) (map[string]any, error) {
 	}
 	// Fake Q-Values map to reuse buildTLS/buildTransport helpers.
 	q := url.Values{}
-	if v.Tls != "" {
+	switch strings.ToLower(v.Tls) {
+	case "", "none", "0", "false":
+	case "tls", "1", "true":
 		q.Set("security", "tls")
-	}
-	if strings.EqualFold(v.Tls, "reality") {
-		q.Set("security", "reality")
+	default:
+		return nil, fmt.Errorf("vmess: unsupported TLS mode")
 	}
 	if v.Sni != "" {
 		q.Set("sni", v.Sni)
@@ -207,8 +226,8 @@ func parseVMess(raw string) (map[string]any, error) {
 	if v.Fp != "" {
 		q.Set("fp", v.Fp)
 	}
-	if v.Tls != "" {
-		tls, tlsErr := buildTLS(q, false)
+	if q.Get("security") != "" {
+		tls, tlsErr := buildTLS(q)
 		if tlsErr != nil {
 			return nil, tlsErr
 		}
@@ -231,7 +250,7 @@ func parseVMess(raw string) (map[string]any, error) {
 // since buildTransport only knows about generic query params.
 func applyTransportExtras(tr map[string]any, v vmessJSON) {
 	switch tr["type"] {
-	case "ws", "http", "httpupgrade", "splithttp":
+	case "ws", "http", "httpupgrade":
 		if v.Path != "" {
 			tr["path"] = v.Path
 		}
@@ -271,7 +290,7 @@ func parseShadowsocksLink(u *url.URL) (map[string]any, error) {
 
 	if u.User != nil {
 		// SIP002: userinfo is base64(method:password)
-		userInfo := decodeUserinfo(u.User.String())
+		userInfo := decodeUserinfo(userInfo(u.User))
 		parts := strings.SplitN(userInfo, ":", 2)
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("ss: invalid userinfo")
@@ -294,13 +313,8 @@ func parseShadowsocksLink(u *url.URL) (map[string]any, error) {
 		case "obfs-local", "simple-obfs":
 			plugin, pluginOpts = "obfs-local", strings.TrimPrefix(pluginOpts, "obfs-local;")
 		case "v2ray-plugin":
-			plugin = "v2ray-plugin"
-		case "shadow-tls":
-			plugin = "shadow-tls"
-		case "":
-			plugin = ""
 		default:
-			return nil, fmt.Errorf("ss: unknown plugin %q", plugin)
+			return nil, fmt.Errorf("%w: shadowsocks plugin", errUnsupportedProxy)
 		}
 	}
 
@@ -323,9 +337,6 @@ func parseShadowsocksLink(u *url.URL) (map[string]any, error) {
 func decodeUserinfo(s string) string {
 	decoded, err := base64Decode(s)
 	if err != nil {
-		if unescaped, uerr := url.QueryUnescape(s); uerr == nil {
-			return unescaped
-		}
 		return s
 	}
 	return string(decoded)
@@ -339,10 +350,7 @@ func parseTrojan(u *url.URL) (map[string]any, error) {
 	if u.User == nil || u.User.String() == "" {
 		return nil, fmt.Errorf("trojan: missing password")
 	}
-	password, err := url.QueryUnescape(u.User.String())
-	if err != nil {
-		password = u.User.String()
-	}
+	password := userInfo(u.User)
 	host, port, err2 := splitHostPort(u.Host)
 	if err2 != nil {
 		return nil, fmt.Errorf("trojan: %w", err2)
@@ -359,7 +367,7 @@ func parseTrojan(u *url.URL) (map[string]any, error) {
 	if q.Get("security") == "" {
 		q.Set("security", "tls")
 	}
-	tls, tlsErr := buildTLS(q, false)
+	tls, tlsErr := buildTLS(q)
 	if tlsErr != nil {
 		return nil, tlsErr
 	}
@@ -380,15 +388,12 @@ func parseTrojan(u *url.URL) (map[string]any, error) {
 // hysteria2
 // ---------------------------------------------------------------------------
 
+// Hysteria fingerprints the full certificate. sing-box's public-key
+// pin is a different digest and cannot be derived from this value.
+var errCertificatePin = errors.New("hysteria2: certificate pinSHA256 cannot be converted to a public-key pin")
+
 func parseHysteria2(u *url.URL) (map[string]any, error) {
-	auth := ""
-	if u.User != nil {
-		if escaped, err := url.QueryUnescape(u.User.String()); err == nil {
-			auth = escaped
-		} else {
-			auth = u.User.String()
-		}
-	}
+	auth := userInfo(u.User)
 	host, port, err := splitHostPort(u.Host)
 	if err != nil {
 		return nil, fmt.Errorf("hysteria2: %w", err)
@@ -407,8 +412,10 @@ func parseHysteria2(u *url.URL) (map[string]any, error) {
 	} else {
 		tls["alpn"] = []string{"h3"}
 	}
-	if pin := q.Get("pinSHA256"); pin != "" {
-		tls["certificate_public_key_sha256"] = []string{pin}
+	for key := range q {
+		if strings.EqualFold(key, "pinSHA256") || strings.EqualFold(key, "pin-sha256") {
+			return nil, errCertificatePin
+		}
 	}
 
 	out := map[string]any{
@@ -429,7 +436,16 @@ func parseHysteria2(u *url.URL) (map[string]any, error) {
 	if ports := q.Get("mport"); ports != "" {
 		var ranges []string
 		for _, p := range strings.Split(ports, ",") {
-			ranges = append(ranges, strings.ReplaceAll(p, "-", ":"))
+			lo, hi, pair := strings.Cut(strings.ReplaceAll(p, "-", ":"), ":")
+			if !pair {
+				hi = lo
+			}
+			left, e1 := atoiStrict(lo)
+			right, e2 := atoiStrict(hi)
+			if e1 != nil || e2 != nil || right < left {
+				return nil, fmt.Errorf("hysteria2: invalid port range")
+			}
+			ranges = append(ranges, lo+":"+hi)
 		}
 		out["server_ports"] = ranges
 		if hop := q.Get("hop_interval"); hop != "" {
@@ -476,6 +492,9 @@ func parseTUIC(u *url.URL) (map[string]any, error) {
 		tls["alpn"] = strings.Split(q.Get("alpn"), ",")
 	} else {
 		tls["alpn"] = []string{"h3"}
+	}
+	if q.Get("disable_sni") == "1" || strings.EqualFold(q.Get("disable_sni"), "true") {
+		tls["disable_sni"] = true
 	}
 	if q.Get("allow_insecure") == "1" || strings.EqualFold(q.Get("allow_insecure"), "true") {
 		tls["insecure"] = true

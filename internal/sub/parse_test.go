@@ -144,11 +144,8 @@ func TestParseHysteria2(t *testing.T) {
 }
 
 func TestHysteria2CertificatePin(t *testing.T) {
-	m := parse(t, "hysteria2://authpass@hy.example.com:443?pinSHA256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D")
-	tls := m["tls"].(map[string]any)
-	pins, ok := tls["certificate_public_key_sha256"].([]any)
-	if !ok || len(pins) != 1 || pins[0] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" {
-		t.Fatalf("certificate pin lost: %v", tls)
+	if _, err := ParseLink("hy2://dummy@example.test:443?pinSHA256=00"); err != errCertificatePin {
+		t.Fatal("certificate fingerprint must not be used as a public key pin")
 	}
 }
 
@@ -165,6 +162,9 @@ func TestParseTUIC(t *testing.T) {
 func TestTUICDisableSNIDoesNotDisableVerification(t *testing.T) {
 	m := parse(t, "tuic://9a6e9c7e-61d8-4ce5-bfb4-1673944b63b4:pa55word-1@example.test:443?disable_sni=true&allow_insecure=0")
 	tls := m["tls"].(map[string]any)
+	if tls["disable_sni"] != true {
+		t.Fatal("disable_sni ignored")
+	}
 	if _, ok := tls["insecure"]; ok {
 		t.Fatalf("disable_sni enabled insecure TLS: %v", tls)
 	}

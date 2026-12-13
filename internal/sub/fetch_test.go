@@ -1,6 +1,8 @@
 package sub
 
 import (
+	"github.com/v0dol4zik/ratbox/internal/textutil"
+
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -340,7 +342,7 @@ func TestFetchSurfacesPlainTextRefusals(t *testing.T) {
 }
 
 func TestFetchRedactsQueryTokens(t *testing.T) {
-	redacted := redactURL("https://sub.example.test/token/abcd?secret=xyz")
+	redacted := textutil.RedactURL("https://sub.example.test/token/abcd?secret=xyz")
 	if strings.Contains(redacted, "secret=xyz") || strings.Contains(redacted, "abcd") || strings.Contains(redacted, "token") {
 		t.Fatalf("token leaked: %s", redacted)
 	}

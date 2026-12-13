@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,10 +20,7 @@ import (
 	"github.com/v0dol4zik/ratbox/internal/textutil"
 )
 
-// errEmptySubscription marks an authoritative "allowed but nothing to serve"
-// response: the payload parsed, the service confirmed the request, and there
-// were zero nodes. Retrying with another client identity cannot help, so the
-// fetch loop stops and reports it.
+// errEmptySubscription marks a response containing no nodes.
 var errEmptySubscription = errors.New("empty subscription")
 var errResponseTooLarge = errors.New("response exceeds 8 MiB")
 
@@ -60,7 +59,12 @@ var ErrDeviceIDRequired = errors.New("device id required")
 // ("Включите X-HWID в настройках клиента", "device id" variants).
 func deviceIDRequired(body string) bool {
 	b := strings.ToLower(body)
-	return strings.Contains(b, "hwid") || strings.Contains(b, "id устройства") || strings.Contains(b, "device id")
+	for _, phrase := range []string{"hwid required", "hwid is required", "missing x-hwid", "device id required", "device id is required", "включите x-hwid", "нужен id устройства", "требуется id устройства"} {
+		if strings.Contains(b, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // SubscriptionInfo carries the provider-side account state panels deliver
@@ -89,28 +93,13 @@ type ParseReport struct {
 	Invalid int
 }
 
-// Fetch downloads a subscription and parses its contents.
-// The payload may be a base64-encoded list or plain text of share links.
-// A non-empty proxyURL routes the download through the service channel
-// so subscription updates survive a broken active node under tun.
-// A non-empty deviceID is sent as the X-HWID header for panels that bind
-// subscriptions to a device identifier.
-func Fetch(subURL string, timeout time.Duration, proxyURL, deviceID string) ([]*model.Node, error) {
-	res, err := FetchSub(subURL, timeout, proxyURL, deviceID)
-	if err != nil {
-		return nil, err
-	}
-	return res.Nodes, nil
-}
-
-// FetchSub is Fetch with the subscription metadata attached.
-func FetchSub(subURL string, timeout time.Duration, proxyURL, deviceID string) (*FetchResult, error) {
-	return FetchSubContext(context.Background(), subURL, timeout, proxyURL, deviceID)
-}
-
 // FetchSubContext bounds all request attempts and honors caller cancellation.
 func FetchSubContext(parent context.Context, subURL string, timeout time.Duration, proxyURL, deviceID string) (*FetchResult, error) {
 	subURL = strings.TrimSpace(subURL)
+	parsed, parseErr := url.Parse(subURL)
+	if parseErr != nil || parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return nil, errors.New("subscription: invalid URL")
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -136,21 +125,24 @@ func FetchSubContext(parent context.Context, subURL string, timeout time.Duratio
 		}
 		if err != nil {
 			if errors.Is(err, errEmptySubscription) {
-				return nil, fmt.Errorf("subscription: the service accepted the request but served no nodes; check the subscription status on the provider's site")
+				return nil, fmt.Errorf("subscription: service served no nodes in this response")
 			}
 			if errors.Is(err, errResponseTooLarge) {
 				return nil, err
 			}
-			lastErr = safeSubscriptionError(err, subURL)
+			lastErr = err
 			if ctx.Err() != nil {
 				break
 			}
 			continue
 		}
 		if placeholderNodes(res.Nodes) {
-			lastErr = fmt.Errorf("subscription: %s served a placeholder (app-not-supported) node to every client identity", redactURL(subURL))
+			lastErr = errors.New("subscription: received only placeholder nodes")
 			continue
 		}
+		count := len(res.Nodes)
+		res.Nodes = slices.DeleteFunc(res.Nodes, isPlaceholderNode)
+		res.Skipped += count - len(res.Nodes)
 		if res.Invalid > 0 {
 			lastErr = fmt.Errorf("subscription: %d proxy definitions failed validation; refusing a partial import", res.Invalid)
 			continue
@@ -188,24 +180,11 @@ func splitSubCredentials(raw string) (target, authHeader string) {
 	if err != nil || u.User == nil {
 		return raw, ""
 	}
-	credentials := u.User.Username()
-	if password, ok := u.User.Password(); ok {
-		credentials += ":" + password
-	}
+	password, _ := u.User.Password()
+	credentials := u.User.Username() + ":" + password
 	authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
 	u.User = nil
 	return u.String(), authHeader
-}
-
-// redactURL is kept small for package-local callers and tests.
-func redactURL(raw string) string {
-	return RedactURL(raw)
-}
-
-// RedactURL keeps only the host. Paths, queries, fragments and userinfo can
-// all contain subscription credentials.
-func RedactURL(raw string) string {
-	return textutil.RedactURL(raw)
 }
 
 // SafeText removes terminal control and formatting characters from untrusted
@@ -214,51 +193,10 @@ func SafeText(text string) string {
 	return textutil.Safe(text)
 }
 
-func safeSubscriptionError(err error, rawURL string) error {
-	if err == nil {
-		return nil
-	}
-	text := err.Error()
-	if u, parseErr := url.Parse(rawURL); parseErr == nil {
-		text = strings.ReplaceAll(text, rawURL, RedactURL(rawURL))
-		if u.User != nil {
-			if userinfo := u.User.String(); userinfo != "" {
-				text = strings.ReplaceAll(text, userinfo, "[redacted]")
-			}
-			if username := u.User.Username(); username != "" {
-				text = strings.ReplaceAll(text, username, "[redacted]")
-			}
-			if password, ok := u.User.Password(); ok {
-				if password != "" {
-					text = strings.ReplaceAll(text, password, "[redacted]")
-				}
-			}
-		}
-		for _, secret := range []string{u.Path, u.RawQuery, u.RequestURI()} {
-			if len(secret) > 1 {
-				text = strings.ReplaceAll(text, secret, "[redacted]")
-			}
-		}
-		for _, values := range u.Query() {
-			for _, secret := range values {
-				if len(secret) >= 4 {
-					text = strings.ReplaceAll(text, secret, "[redacted]")
-				}
-			}
-		}
-		for _, secret := range strings.Split(u.Path, "/") {
-			if len(secret) >= 4 {
-				text = strings.ReplaceAll(text, secret, "[redacted]")
-			}
-		}
-	}
-	return errors.New(SafeText(text))
-}
-
 func fetchOnce(ctx context.Context, client *http.Client, target, ua, deviceID, authHeader string) (*FetchResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("subscription: invalid request")
 	}
 	req.Header.Set("User-Agent", ua)
 	if deviceID != "" {
@@ -269,7 +207,10 @@ func fetchOnce(ctx context.Context, client *http.Client, target, ua, deviceID, a
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("subscription: request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -277,16 +218,15 @@ func fetchOnce(ctx context.Context, client *http.Client, target, ua, deviceID, a
 		if resp.StatusCode == http.StatusBadRequest && deviceIDRequired(string(body)) {
 			return nil, ErrDeviceIDRequired
 		}
-		// Short plain-text explanations ("Достигнут лимит устройств…") are
-		// more useful than a bare status code; structured payloads stay hidden.
-		if s := strings.TrimSpace(string(body)); s != "" && len(s) <= 200 && !strings.ContainsAny(s, "{}<") {
-			return nil, fmt.Errorf("subscription: http %d: %s", resp.StatusCode, strings.ReplaceAll(s, "\n", " "))
+		// Do not echo arbitrary provider messages, which can reflect credentials.
+		if strings.Contains(strings.ToLower(string(body)), "лимит устройств") {
+			return nil, fmt.Errorf("subscription: http %d (лимит устройств)", resp.StatusCode)
 		}
 		return nil, fmt.Errorf("subscription: http %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20+1))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("subscription: response read failed")
 	}
 	if len(body) > 8<<20 {
 		return nil, fmt.Errorf("subscription: %w", errResponseTooLarge)
@@ -312,6 +252,7 @@ func parseSubscriptionUserInfo(h string) *SubscriptionInfo {
 		return nil
 	}
 	info := &SubscriptionInfo{}
+	seen := false
 	for _, field := range strings.Split(h, ";") {
 		i := strings.Index(field, "=")
 		if i < 0 {
@@ -331,9 +272,12 @@ func parseSubscriptionUserInfo(h string) *SubscriptionInfo {
 			info.Total = value
 		case "expire":
 			info.Expire = value
+		default:
+			continue
 		}
+		seen = true
 	}
-	if info.Upload == 0 && info.Download == 0 && info.Total == 0 && info.Expire == 0 {
+	if !seen {
 		return nil
 	}
 	return info
@@ -342,38 +286,11 @@ func parseSubscriptionUserInfo(h string) *SubscriptionInfo {
 // dispositionFilename extracts a usable name from a content-disposition
 // header ("attachment; filename=\"name\"" or filename*=UTF-8”name).
 func dispositionFilename(h string) string {
-	return SafeText(dispositionFilenameRaw(h))
-}
-
-func dispositionFilenameRaw(h string) string {
-	if h == "" {
+	_, params, err := mime.ParseMediaType(h)
+	if err != nil {
 		return ""
 	}
-	if i := strings.Index(h, "filename*="); i >= 0 {
-		s := strings.TrimSpace(h[i+len("filename*="):])
-		if j := strings.Index(s, "''"); j >= 0 {
-			s = s[j+2:]
-		}
-		s = strings.Trim(strings.SplitN(s, ";", 2)[0], `"`)
-		if un, err := url.QueryUnescape(s); err == nil {
-			return strings.TrimSpace(un)
-		}
-		return s
-	}
-	if i := strings.Index(h, "filename="); i >= 0 {
-		s := strings.TrimSpace(h[i+len("filename="):])
-		s = strings.Trim(strings.SplitN(s, ";", 2)[0], `"`)
-		return strings.TrimSpace(s)
-	}
-	return ""
-}
-
-// ParseSubscriptionBody parses a raw subscription payload: share links,
-// base64 of them, or a full sing-box config some panels serve to a
-// sing-box User-Agent.
-func ParseSubscriptionBody(body string) ([]*model.Node, error) {
-	report, err := ParseSubscriptionBodyReport(body)
-	return report.Nodes, err
+	return SafeText(strings.TrimSpace(params["filename"]))
 }
 
 // ParseSubscriptionBodyReport parses a payload and reports unsupported and
@@ -398,10 +315,20 @@ func ParseSubscriptionBodyReport(body string) (ParseReport, error) {
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		if !isSupportedLink(line) {
+			if scheme, _, ok := strings.Cut(line, "://"); ok && scheme != "" && !strings.ContainsAny(scheme, " \t#") {
+				report.Skipped++
+			}
 			continue
 		}
 		node, err := ParseLink(line)
 		if err != nil {
+			if errors.Is(err, errUnsupportedProxy) {
+				report.Skipped++
+				continue
+			}
+			if errors.Is(err, errCertificatePin) {
+				return report, err
+			}
 			errs++
 			report.Invalid++
 			continue
@@ -433,7 +360,7 @@ func parseSingBoxConfig(content string) (ParseReport, bool, error) {
 		Outbounds []json.RawMessage `json:"outbounds"`
 	}
 	if err := json.Unmarshal([]byte(content), &cfg); err != nil {
-		return report, true, fmt.Errorf("subscription: invalid sing-box config: %v", err)
+		return report, true, errors.New("subscription: invalid sing-box config")
 	}
 	nonProxy := map[string]bool{"selector": true, "urltest": true, "direct": true, "block": true, "dns": true}
 	// sing-box supports a fixed transport set; panels occasionally mix in
@@ -441,8 +368,11 @@ func parseSingBoxConfig(content string) (ParseReport, bool, error) {
 	supportedTransport := map[string]bool{"http": true, "ws": true, "grpc": true, "quic": true, "httpupgrade": true}
 	for _, raw := range cfg.Outbounds {
 		var o struct {
-			Type      string `json:"type"`
-			Tag       string `json:"tag"`
+			Type      string   `json:"type"`
+			Tag       string   `json:"tag"`
+			Server    string   `json:"server"`
+			Port      int      `json:"server_port"`
+			Ports     []string `json:"server_ports"`
 			Transport *struct {
 				Type string `json:"type"`
 			} `json:"transport"`
@@ -456,6 +386,19 @@ func parseSingBoxConfig(content string) (ParseReport, bool, error) {
 		}
 		if o.Type == "" || o.Tag == "" {
 			report.Invalid++
+			continue
+		}
+		switch o.Type {
+		case "socks", "http", "shadowsocks", "vmess", "trojan", "vless", "shadowtls", "ssh", "anytls", "tuic", "naive", "hysteria", "hysteria2":
+			hopping := (o.Type == "hysteria" || o.Type == "hysteria2") && len(o.Ports) > 0
+			if strings.TrimSpace(o.Server) == "" || o.Port < 0 || o.Port > 65535 || (o.Port == 0 && !hopping) {
+				report.Invalid++
+				continue
+			}
+		case "wireguard", "tor", "mieru":
+			// These have their own endpoint and port options.
+		default:
+			report.Skipped++
 			continue
 		}
 		if o.Transport != nil && !supportedTransport[o.Transport.Type] {
@@ -504,7 +447,7 @@ func bodyFormatHint(content string) string {
 	case strings.HasPrefix(trimmed, "<"):
 		return "html response (likely an error or login page); check the url"
 	case looksLikeClashYAML(trimmed):
-		return "clash yaml could not be parsed; report it with the subscription url"
+		return "invalid clash yaml"
 	case strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "["):
 		return "json without proxy outbounds"
 	case trimmed == "":

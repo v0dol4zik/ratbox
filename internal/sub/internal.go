@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -12,18 +13,10 @@ import (
 )
 
 // buildTLS builds a sing-box tls block from common share link params.
-// security: none|tls|reality (default "" => no tls unless defaultTLS).
-func buildTLS(q url.Values, defaultTLS bool) (map[string]any, error) {
+func buildTLS(q url.Values) (map[string]any, error) {
 	security := strings.ToLower(q.Get("security"))
-	if security == "" {
-		if defaultTLS {
-			security = "tls"
-		} else {
-			return nil, nil
-		}
-	}
 	switch security {
-	case "none", "0":
+	case "", "none", "0":
 		return nil, nil
 	case "tls", "reality":
 	default:
@@ -61,6 +54,8 @@ func buildTLS(q url.Values, defaultTLS bool) (map[string]any, error) {
 		reality := map[string]any{"enabled": true}
 		if pbk := q.Get("pbk"); pbk != "" {
 			reality["public_key"] = pbk
+		} else {
+			return nil, fmt.Errorf("reality: public key required")
 		}
 		if sid := q.Get("sid"); sid != "" {
 			reality["short_id"] = sid
@@ -125,7 +120,7 @@ func buildTransport(network string, q url.Values) (map[string]any, error) {
 	case "quic":
 		return map[string]any{"type": "quic"}, nil
 	default:
-		return nil, fmt.Errorf("transport %q is not supported by the sing-box core", network)
+		return nil, fmt.Errorf("%w: transport %q is not supported by the sing-box core", errUnsupportedProxy, network)
 	}
 }
 
@@ -134,20 +129,23 @@ func splitHostPort(hostport string) (string, int, error) {
 	if hostport == "" {
 		return "", 0, fmt.Errorf("empty host")
 	}
-	// IPv6 literal
-	addr, err := netip.ParseAddrPort(hostport)
-	if err == nil {
-		return addr.Addr().String(), int(addr.Port()), nil
+	if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
+		addr, err := netip.ParseAddr(hostport[1 : len(hostport)-1])
+		if err != nil || !addr.Is6() {
+			return "", 0, fmt.Errorf("invalid IPv6 address")
+		}
+		return addr.String(), 443, nil
 	}
-	i := strings.LastIndex(hostport, ":")
-	if i < 0 {
-		// hysteria2 style without port on 443
-		return strings.Trim(hostport, "[]"), 443, nil
+	if !strings.Contains(hostport, ":") {
+		return hostport, 443, nil
 	}
-	host := strings.Trim(hostport[:i], "[]")
-	port, err := atoiStrict(hostport[i+1:])
+	host, raw, err := net.SplitHostPort(hostport)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return "", 0, fmt.Errorf("invalid server address")
+	}
+	port, err := atoiStrict(raw)
 	if err != nil {
-		return "", 0, fmt.Errorf("invalid port in %q", hostport)
+		return "", 0, fmt.Errorf("invalid port")
 	}
 	return host, port, nil
 }

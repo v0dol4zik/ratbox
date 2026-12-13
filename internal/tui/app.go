@@ -888,7 +888,7 @@ func (a *App) subFetchCmdWithID(raw string, add bool, subID, reason string, auto
 	a.fetchOps[scope] = op
 	proxyURL := a.serviceProxy()
 	return func() tea.Msg {
-		res, err := sub.FetchSub(subURL, 15*time.Second, proxyURL, deviceID)
+		res, err := sub.FetchSubContext(context.Background(), subURL, 15*time.Second, proxyURL, deviceID)
 		msg := subFetchedMsg{add: add, subID: subID, reason: reason, name: name, url: subURL,
 			auto: auto, op: op, scope: scope, deviceID: deviceID, hwidRetried: retried}
 		if res != nil {

@@ -24,7 +24,8 @@ func TestBuildConfigFromClashYAML(t *testing.T) {
   - {name: HY, type: hysteria2, server: hy.example.test, port: 36712, password: pw, sni: hy.example.test}
   - {name: TU, type: tuic, server: tuic.example.test, port: 8443, uuid: 4684e978-11e3-46cd-be8b-e91c321bc418, password: pw, sni: tuic.example.test}
 `
-	nodes, err := sub.ParseClashYAML(body)
+	report, err := sub.ParseClashYAMLReport(body)
+	nodes := report.Nodes
 	if err != nil {
 		t.Fatal(err)
 	}

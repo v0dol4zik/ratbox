@@ -44,6 +44,9 @@ type clashProxy struct {
 	Obfs         string         `yaml:"obfs"`
 	ObfsPassword string         `yaml:"obfs-password"`
 	Plugin       string         `yaml:"plugin"`
+	HTTP         *clashHTTPOpts `yaml:"http-opts"`
+	H2           *clashHTTPOpts `yaml:"h2-opts"`
+	DisableSNI   bool           `yaml:"disable-sni"`
 	WS           *clashWSOpts   `yaml:"ws-opts"`
 	GRPC         *clashGRPCOpts `yaml:"grpc-opts"`
 	Reality      *struct {
@@ -66,6 +69,12 @@ type clashPluginOpts struct {
 	TLS      bool   `yaml:"tls"`
 }
 
+type clashHTTPOpts struct {
+	Path    any            `yaml:"path"`
+	Host    any            `yaml:"host"`
+	Headers map[string]any `yaml:"headers"`
+}
+
 type clashWSOpts struct {
 	Path    string            `yaml:"path"`
 	Headers map[string]string `yaml:"headers"`
@@ -75,19 +84,13 @@ type clashGRPCOpts struct {
 	ServiceName string `yaml:"grpc-service-name"`
 }
 
-// ParseClashYAML converts a clash/mihomo subscription into nodes.
-func ParseClashYAML(body string) ([]*model.Node, error) {
-	report, err := ParseClashYAMLReport(body)
-	return report.Nodes, err
-}
-
 // ParseClashYAMLReport distinguishes unsupported entries from malformed
 // supported entries; the latter must not silently replace a good refresh.
 func ParseClashYAMLReport(body string) (ParseReport, error) {
 	var report ParseReport
 	var cfg clashConfig
 	if err := yaml.Unmarshal([]byte(body), &cfg); err != nil {
-		return report, fmt.Errorf("subscription: invalid clash yaml: %v", err)
+		return report, errors.New("subscription: invalid clash yaml")
 	}
 	if len(cfg.Proxies) == 0 {
 		return report, fmt.Errorf("subscription: clash yaml contains no proxy entries: %w", errEmptySubscription)
@@ -95,6 +98,9 @@ func ParseClashYAMLReport(body string) (ParseReport, error) {
 	for _, p := range cfg.Proxies {
 		out, err := p.outbound()
 		if err != nil {
+			if errors.Is(err, errCertificatePin) {
+				return report, err
+			}
 			if errors.Is(err, errUnsupportedProxy) {
 				report.Skipped++
 			} else {
@@ -120,6 +126,11 @@ func ParseClashYAMLReport(body string) (ParseReport, error) {
 }
 
 func (p clashProxy) outbound() (map[string]any, error) {
+	switch strings.ToLower(p.Type) {
+	case "ss", "vmess", "vless", "trojan", "hysteria2", "hy2", "tuic":
+	default:
+		return nil, errUnsupportedProxy
+	}
 	if p.Server == "" {
 		return nil, fmt.Errorf("missing server")
 	}
@@ -198,12 +209,8 @@ func (p clashProxy) outbound() (map[string]any, error) {
 	case "hysteria2", "hy2":
 		base["type"], base["password"] = "hysteria2", p.Password
 		tls := map[string]any{"enabled": true, "alpn": []string{"h3"}}
-		pin := p.PinSHA256
-		if pin == "" {
-			pin = p.PinSHA256Alt
-		}
-		if pin != "" {
-			tls["certificate_public_key_sha256"] = []string{pin}
+		if p.PinSHA256 != "" || p.PinSHA256Alt != "" {
+			return nil, errCertificatePin
 		}
 		if name := p.tlsName(); name != "" {
 			tls["server_name"] = name
@@ -230,6 +237,9 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			base["password"] = p.Password
 		}
 		tls := map[string]any{"enabled": true, "server_name": p.Server}
+		if p.DisableSNI {
+			tls["disable_sni"] = true
+		}
 		if name := p.tlsName(); name != "" {
 			tls["server_name"] = name
 		}
@@ -250,8 +260,6 @@ func (p clashProxy) outbound() (map[string]any, error) {
 		if p.UDPRelayMode != "" {
 			base["udp_relay_mode"] = p.UDPRelayMode
 		}
-	default:
-		return nil, fmt.Errorf("%w: clash proxy type %q", errUnsupportedProxy, p.Type)
 	}
 	return base, nil
 }
@@ -288,6 +296,8 @@ func (p clashProxy) tlsBlock() (map[string]any, error) {
 		reality := map[string]any{"enabled": true}
 		if p.Reality.PublicKey != "" {
 			reality["public_key"] = p.Reality.PublicKey
+		} else {
+			return nil, fmt.Errorf("reality: missing public key")
 		}
 		if p.Reality.ShortID != "" {
 			reality["short_id"] = p.Reality.ShortID
@@ -321,8 +331,10 @@ func (p clashProxy) applyTransport(base map[string]any) error {
 			if p.WS.Path != "" {
 				tr["path"] = p.WS.Path
 			}
-			if host := p.WS.Headers["Host"]; host != "" {
-				setHeader(tr, "Host", host)
+			for k, host := range p.WS.Headers {
+				if strings.EqualFold(k, "host") && host != "" {
+					setHeader(tr, "Host", host)
+				}
 			}
 		}
 		base["transport"] = tr
@@ -334,12 +346,22 @@ func (p clashProxy) applyTransport(base map[string]any) error {
 		base["transport"] = tr
 	case "http", "h2":
 		tr := map[string]any{"type": "http"}
-		if p.WS != nil {
-			if p.WS.Path != "" {
-				tr["path"] = p.WS.Path
+		opts := p.HTTP
+		if network == "h2" {
+			opts = p.H2
+		}
+		if opts != nil {
+			if paths := clashStringList(opts.Path); len(paths) > 0 {
+				tr["path"] = paths[0]
 			}
-			if host := p.WS.Headers["Host"]; host != "" {
-				tr["host"] = []string{host}
+			hosts := clashStringList(opts.Host)
+			for key, v := range opts.Headers {
+				if strings.EqualFold(key, "host") {
+					hosts = clashStringList(v)
+				}
+			}
+			if len(hosts) > 0 {
+				tr["host"] = hosts
 			}
 		}
 		base["transport"] = tr
@@ -420,27 +442,11 @@ func clashStringList(v any) []string {
 
 // clashMbps parses clash bandwidth values like 100, "100" or "100 Mbps".
 func clashMbps(v any) int {
-	switch t := v.(type) {
-	case int:
-		return t
-	case float64:
-		return int(t)
-	case string:
-		digits := ""
-		for _, r := range t {
-			if r >= '0' && r <= '9' {
-				digits += string(r)
-				continue
-			}
-			if digits != "" {
-				break
-			}
-		}
-		n, err := strconv.Atoi(digits)
-		if err != nil {
-			return 0
-		}
-		return n
+	raw := strings.TrimSpace(fmt.Sprint(v))
+	raw = strings.TrimSpace(strings.TrimSuffix(strings.ToLower(raw), "mbps"))
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0
 	}
-	return 0
+	return n
 }
