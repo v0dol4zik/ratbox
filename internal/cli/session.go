@@ -47,6 +47,17 @@ func (v stateView) print(o output) error {
 	return o.line(v, "State: %s | Saved mixed port: %d | Saved TUN: %t\n", v.State, v.MixedPort, v.SavedTUN)
 }
 
+func unsupervisedCore(dir string) bool {
+	for _, root := range []string{dir, runtimePath(dir)} {
+		for _, name := range []string{"core", "core-test"} {
+			if process.CorePresent(filepath.Join(root, name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func status(ctx context.Context, dir, path string, o output) error {
 	busy, err := lockHeld(dir)
 	if err != nil {
@@ -61,6 +72,8 @@ func status(ctx context.Context, dir, path string, o output) error {
 		// The lock is held by the TUI, a one-shot CLI command or a CLI
 		// session still starting. None of these imply a running core.
 		state = "busy"
+	} else if unsupervisedCore(dir) {
+		state = "orphaned"
 	}
 	s, err := store.ReadSnapshot(path)
 	if err != nil {
@@ -75,6 +88,9 @@ func stop(ctx context.Context, dir string, o output) error {
 		return err
 	}
 	if !busy {
+		if unsupervisedCore(dir) {
+			return errors.New("core found without a supervisor, no CLI session to stop")
+		}
 		return errors.New("no foreground CLI session")
 	}
 	if err := controlRequest(ctx, dir, http.MethodPost, "/stop", nil); err != nil {
@@ -121,7 +137,7 @@ func controlRequest(ctx context.Context, dir, method, endpoint string, response 
 		return nil
 	}
 	if response != nil && resp.StatusCode == http.StatusOK {
-		return json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(response)
+		return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(response)
 	}
 	return errors.New("unexpected CLI control response")
 }
@@ -130,6 +146,9 @@ func controlRequest(ctx context.Context, dir, method, endpoint string, response 
 // supervisor may have left its socket pathname behind, but never a live
 // supervisor holding this same lock.
 func listenControl(path string) (*net.UnixListener, error) {
+	if len(path) >= 108 {
+		return nil, errors.New("CLI socket path too long, shorten XDG_DATA_HOME")
+	}
 	info, err := os.Lstat(path)
 	switch {
 	case err == nil:
@@ -146,7 +165,7 @@ func listenControl(path string) (*net.UnixListener, error) {
 }
 
 func startOptions(s *store.Store, id string) (process.StartOptions, error) {
-	nodes := profileNodes(s)
+	nodes := s.ProfileNodes()
 	if len(nodes) == 0 {
 		return process.StartOptions{}, errors.New("no nodes in the active profile")
 	}
@@ -180,18 +199,18 @@ func start(ctx context.Context, s *store.Store, dir, id string, o output) (retEr
 	if err != nil {
 		return err
 	}
+	l, err := listenControl(filepath.Join(runtime, controlFile))
+	if err != nil {
+		return fmt.Errorf("CLI control socket: %w", err)
+	}
+	defer l.Close()
+
 	mgr := process.NewManager(process.Config{Binary: s.CoreBinary, MixedPort: s.MixedPort, DataDir: filepath.Join(runtime, "core")})
 	_, err = startCore(ctx, mgr, opts)
 	defer func() { retErr = errors.Join(retErr, mgr.Stop()) }()
 	if err != nil {
 		return err
 	}
-
-	l, err := listenControl(filepath.Join(runtime, controlFile))
-	if err != nil {
-		return fmt.Errorf("CLI control socket: %w", err)
-	}
-	defer l.Close()
 
 	v := savedState(s, "running")
 	v.Proxy = net.JoinHostPort("127.0.0.1", strconv.Itoa(s.MixedPort))
@@ -287,17 +306,6 @@ func startCore(parent context.Context, mgr *process.Manager, opts process.StartO
 	return c, nil
 }
 
-func profileNodes(s *store.Store) []*model.Node {
-	nodes := make([]*model.Node, 0, len(s.Nodes))
-	pinned := s.ActiveSubID != "" && s.Sub(s.ActiveSubID) != nil
-	for _, n := range s.Nodes {
-		if !pinned || n.SubID == "" || n.SubID == s.ActiveSubID {
-			nodes = append(nodes, n)
-		}
-	}
-	return nodes
-}
-
 func nodeByID(nodes []*model.Node, id string) *model.Node {
 	for _, n := range nodes {
 		if n.ID == id {
@@ -321,7 +329,7 @@ func (r testRow) print(o output) error {
 }
 
 func testNodes(ctx context.Context, s *store.Store, dir, id string, all bool, o output) (retErr error) {
-	nodes := profileNodes(s)
+	nodes := s.ProfileNodes()
 	if !all {
 		n := nodeByID(nodes, id)
 		if n == nil {

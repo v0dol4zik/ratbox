@@ -33,10 +33,6 @@ func New(baseURL, secret string) *Client {
 	}
 }
 
-func (c *Client) do(method, path string, body []byte) ([]byte, error) {
-	return c.doContext(context.Background(), method, path, body)
-}
-
 func (c *Client) doContext(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
@@ -76,9 +72,9 @@ type Proxy struct {
 	Type string `json:"type"`
 }
 
-// Proxies returns the proxy map from /proxies.
-func (c *Client) Proxies() (map[string]Proxy, error) {
-	data, err := c.do(http.MethodGet, "/proxies", nil)
+// ProxiesContext returns the proxy map from /proxies.
+func (c *Client) ProxiesContext(ctx context.Context) (map[string]Proxy, error) {
+	data, err := c.doContext(ctx, http.MethodGet, "/proxies", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +83,9 @@ func (c *Client) Proxies() (map[string]Proxy, error) {
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
 		return nil, err
+	}
+	if res.Proxies == nil {
+		return nil, fmt.Errorf("missing proxies")
 	}
 	return res.Proxies, nil
 }
@@ -106,7 +105,7 @@ func (c *Client) SelectContext(ctx context.Context, group, node string) error {
 }
 
 type delayResult struct {
-	Delay int `json:"delay"`
+	Delay *int `json:"delay"`
 }
 
 // ProbeDelay requests one URL test after the caller has acquired a probe slot.
@@ -114,11 +113,6 @@ func (c *Client) ProbeDelay(parent context.Context, node string) (int, error) {
 	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()
 	return c.DelayContext(ctx, node, probeTimeout, DefaultTestURL)
-}
-
-// Delay performs an urltest through the named proxy and returns the delay in ms.
-func (c *Client) Delay(node string, timeout time.Duration, testURL string) (int, error) {
-	return c.DelayContext(context.Background(), node, timeout, testURL)
 }
 
 // DelayContext is Delay with a caller-controlled overall deadline.
@@ -135,7 +129,10 @@ func (c *Client) DelayContext(ctx context.Context, node string, timeout time.Dur
 	if err := json.Unmarshal(data, &res); err != nil {
 		return 0, err
 	}
-	return res.Delay, nil
+	if res.Delay == nil || *res.Delay < 0 {
+		return 0, fmt.Errorf("invalid delay response")
+	}
+	return *res.Delay, nil
 }
 
 // Connection identifies a live connection and the inbound that received it.
@@ -169,7 +166,11 @@ type Traffic struct {
 }
 
 func (c *Client) Traffic() (Traffic, error) {
-	data, err := c.do(http.MethodGet, "/connections", nil)
+	return c.TrafficContext(context.Background())
+}
+
+func (c *Client) TrafficContext(ctx context.Context) (Traffic, error) {
+	data, err := c.doContext(ctx, http.MethodGet, "/connections", nil)
 	if err != nil {
 		return Traffic{}, err
 	}
@@ -195,6 +196,9 @@ func (c *Client) VersionContext(ctx context.Context) (string, error) {
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
 		return "", err
+	}
+	if res.Version == "" {
+		return "", fmt.Errorf("empty API version")
 	}
 	return res.Version, nil
 }

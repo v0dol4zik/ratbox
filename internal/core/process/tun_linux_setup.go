@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -45,7 +46,11 @@ func preflightRedirect() error {
 	}
 	out, err := commandOutput("sudo", "-n", "nft", "list", "tables")
 	if err != nil {
-		return fmt.Errorf("%w: cannot inspect nftables", ErrTUNAdminRequired)
+		var status *exec.ExitError
+		if errors.As(err, &status) && status.ExitCode() == 1 && strings.Contains(strings.ToLower(string(out)), "sudo:") && !strings.Contains(string(out), "nft:") {
+			return fmt.Errorf("%w: cannot inspect nftables", ErrTUNAdminRequired)
+		}
+		return fmt.Errorf("nftables inspection failed")
 	}
 	return checkRedirectTables(string(out))
 }
@@ -53,7 +58,7 @@ func preflightRedirect() error {
 func checkRedirectTables(out string) error {
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && fields[2] == "sing-box" {
+		if len(fields) >= 3 && fields[0] == "table" && fields[1] == "inet" && fields[2] == "sing-box" {
 			return fmt.Errorf("nftables table inet sing-box already exists; ratbox will not overwrite another core's rules. Stop its owner before starting TUN (do not flush the firewall)")
 		}
 	}
@@ -95,21 +100,31 @@ func discoverBootstrapDNS() (string, error) {
 
 func defaultUplink(data []byte) (string, error) {
 	var routes []struct {
-		Dev string `json:"dev"`
+		Dev    string   `json:"dev"`
+		Metric int      `json:"metric"`
+		Flags  []string `json:"flags"`
 	}
 	if err := json.Unmarshal(data, &routes); err != nil {
 		return "", err
 	}
+	dev, metric := "", 0
 	for _, r := range routes {
-		if r.Dev != "" && r.Dev != TunName {
-			return r.Dev, nil
+		if r.Dev == "" || r.Dev == TunName || r.Dev == "lo" || slices.Contains(r.Flags, "linkdown") || slices.Contains(r.Flags, "dead") {
+			continue
 		}
+		if dev == "" || r.Metric < metric {
+			dev, metric = r.Dev, r.Metric
+		}
+	}
+	if dev != "" {
+		return dev, nil
 	}
 	return "", fmt.Errorf("no physical default uplink found")
 }
 
 func firstDNSAddress(text string) string {
 	for _, field := range strings.Fields(text) {
+		field, _, _ = strings.Cut(field, "#")
 		addr, err := netip.ParseAddr(field)
 		if err == nil && !addr.IsLoopback() && !addr.IsUnspecified() && !addr.IsMulticast() {
 			return addr.String()

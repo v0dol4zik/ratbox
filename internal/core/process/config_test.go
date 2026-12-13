@@ -1,15 +1,12 @@
 package process
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -39,7 +36,7 @@ func TestBuildConfigChecks(t *testing.T) {
 	bin := sbPath(t)
 	links := []string{
 		"vless://0301020304050607-0809101112131415@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.yahoo.com&fp=chrome&pbk=WgRxwG7Nsex8lbLs2p6Tr5Ph0l1gxl4HgAl5i0EcKwo&sid=ab12&spx=%2F&spx=%2F&type=tcp#Reality",
-		"vless://uuid@1.2.3.4:8443?type=ws&security=tls&sni=cd.example.com&host=cd.example.com&path=%2Fws#WS",
+		"vless://uuid@192.0.2.1:8443?type=ws&security=tls&sni=cd.example.test&host=cd.example.test&path=%2Fws#WS",
 		"vless://uuid@grpc.example.com:443?security=tls&type=grpc&serviceName=GrpcSvc&sni=grpc.example.com#GRPC",
 		"hysteria2://authpass@hy.example.test:36712?sni=hy.example.test&insecure=1&upmbps=100&downmbps=500&obfs=salamander&obfs-password=obpass&mport=20000-30000&hop_interval=500#Hy2",
 		"hysteria2://authpass@hy2.example.com:443?sni=hy2.example.com#Hy2Plain",
@@ -140,7 +137,7 @@ func TestBuildConfigTUN(t *testing.T) {
 	bin := sbPath(t)
 	links := []string{
 		"vless://uuid@1.2.3.4:8443?type=ws&security=tls&sni=cd.example.com&host=cd.example.com&path=%2Fws#WS",
-		"hysteria2://authpass@hy.example.com:36712?sni=hy.example.com#Hy2",
+		"hysteria2://authpass@hy.example.test:36712?sni=hy.example.test#Hy2",
 	}
 	var nodes []*model.Node
 	for _, link := range links {
@@ -172,7 +169,7 @@ func TestBuildConfigAutoRU(t *testing.T) {
 	bin := sbPath(t)
 	links := []string{
 		"vless://uuid@1.2.3.4:8443?type=ws&security=tls&sni=cd.example.com&host=cd.example.com&path=%2Fws#WS",
-		"hysteria2://authpass@hy.example.com:36712?sni=hy.example.com#Hy2",
+		"hysteria2://authpass@hy.example.test:36712?sni=hy.example.test#Hy2",
 	}
 	var nodes []*model.Node
 	for _, link := range links {
@@ -261,57 +258,35 @@ func TestBuildConfigAutoRU(t *testing.T) {
 // with the mixed-only config and waits for the clash api.
 func TestCoreStartSmoke(t *testing.T) {
 	bin := sbPath(t)
-	n, err := sub.ParseLink("vless://uuid@1.2.3.4:8443?type=ws&security=tls&sni=cd.example.com&host=cd.example.com&path=%2Fws#WS")
+	n, err := sub.ParseLink("vless://dummy@192.0.2.1:8443?type=ws&security=tls&sni=cd.example.test#WS")
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodes := []*model.Node{n}
-	dir := t.TempDir()
-	_, secret, err := freeController()
+	mgr, err := NewTestManager(bin, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// pick a free local port for the mixed inbound (FlClash etc. may hold 2080)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+	if err := mgr.Start(StartOptions{Nodes: []*model.Node{n}, ActiveTag: n.Tag}); err != nil {
 		t.Fatal(err)
 	}
-	mixedPort := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	// a fixed controller port collides with TIME_WAIT sockets of a previous
-	// run; take a free one
-	cl, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	controller := "127.0.0.1:" + strconv.Itoa(cl.Addr().(*net.TCPAddr).Port)
-	_ = cl.Close()
-	cfg, err := BuildConfig(StartOptions{Nodes: nodes, ActiveTag: n.Tag, Auto: true, ServicePort: 39104},
-		mixedPort, controller, secret, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "smoke.json")
-	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(bin, "run", "-c", cfgPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	cmd.Stdout = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() }()
-
-	client := clash.New("http://"+controller, secret)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := client.Version(); err == nil {
-			return // api answered: the core booted
+	defer func() {
+		if err := mgr.Stop(); err != nil {
+			t.Error(err)
 		}
-		time.Sleep(100 * time.Millisecond)
+	}()
+	client := clash.New(mgr.Controller(), mgr.Secret())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		if _, err := client.VersionContext(ctx); err == nil {
+			return
+		}
+		select {
+		case <-mgr.Done():
+			t.Fatal("core exited before API readiness")
+		case <-ctx.Done():
+			t.Fatal("core startup timed out")
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	t.Fatalf("core did not boot;log:\n%s", stderr.String())
 }

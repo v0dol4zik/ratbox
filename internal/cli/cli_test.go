@@ -168,13 +168,13 @@ func TestForegroundControl(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	exit := make(chan error, 1)
-	v := stateView{State: "running", Proxy: "127.0.0.1:12334", Selection: "example"}
+	v := stateView{State: "running", Proxy: "127.0.0.1:12334", Selection: strings.Repeat("x", 17000)}
 	go func() {
 		exit <- serveSession(ctx, l, make(chan struct{}), v, output{io.Discard, false})
 	}()
 	var observed stateView
 	if err := controlRequest(ctx, dir, http.MethodGet, "/status", &observed); err != nil || observed != v {
-		t.Fatalf("control status: %+v, %v", observed, err)
+		t.Fatalf("control status mismatch: %v", err)
 	}
 	var out bytes.Buffer
 	if err := stop(ctx, dir, output{&out, true}); err != nil || !strings.Contains(out.String(), `"state":"stopping"`) {
@@ -245,7 +245,7 @@ func TestImportAndRefreshSubscription(t *testing.T) {
 	}
 	const raw = "https://panel.example.test/private-token"
 	mkNode := func(tag string) *model.Node {
-		return &model.Node{Tag: tag, Outbound: json.RawMessage(`{"type":"trojan","password":"dummy"}`)}
+		return &model.Node{Tag: tag, Outbound: json.RawMessage(`{"type":"trojan","server":"example.test","server_port":443,"password":"dummy"}`)}
 	}
 	var out bytes.Buffer
 	o := output{&out, true}
@@ -290,6 +290,12 @@ func TestImportAndRefreshSubscription(t *testing.T) {
 	})
 	if err != nil || len(s.Nodes) != 1 || s.Nodes[0].Tag != "new name" || s.Nodes[0].ID != s.ActiveNodeID || s.ActiveNodeID == "" {
 		t.Fatalf("refresh did not preserve selection: %v", err)
+	}
+	if target.TrafficTotal != 100 {
+		t.Fatal("missing metadata erased quota")
+	}
+	if err := importSub(t.Context(), s, false, raw, "", o, nil); err == nil {
+		t.Fatal("duplicate subscription accepted")
 	}
 	if strings.Contains(out.String(), "dummy-device") {
 		t.Fatal("refresh output contained a device ID")
@@ -352,5 +358,11 @@ func TestControlStopAcknowledgedBeforeExit(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("stop did not cancel the foreground session")
+	}
+}
+
+func TestLongControlPath(t *testing.T) {
+	if _, err := listenControl(filepath.Join(t.TempDir(), strings.Repeat("a", 108))); err == nil || !strings.Contains(err.Error(), "XDG_DATA_HOME") {
+		t.Fatal("missing socket path diagnostic")
 	}
 }

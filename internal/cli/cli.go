@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/v0dol4zik/ratbox/internal/core/process"
 	"github.com/v0dol4zik/ratbox/internal/model"
 	"github.com/v0dol4zik/ratbox/internal/store"
 	"github.com/v0dol4zik/ratbox/internal/sub"
@@ -215,6 +216,9 @@ func Run(ctx context.Context, args []string, in io.Reader, stdout io.Writer) err
 	}
 	switch cmd {
 	case "add-node":
+		if err := process.CheckNodes(ctx, s.CoreBinary, []*model.Node{manual}); err != nil {
+			return err
+		}
 		s.AddManualNode(manual)
 		if err := s.Save(); err != nil {
 			return err
@@ -251,7 +255,10 @@ func validSubURL(raw string) bool {
 type subFetcher func(context.Context, string, time.Duration, string, string) (*sub.FetchResult, error)
 
 func importSub(ctx context.Context, s *store.Store, update bool, arg, name string, o output, fetch subFetcher) error {
-	raw, deviceID := arg, ""
+	raw, deviceID := arg, s.PendingDeviceID(arg)
+	if !update && s.SubByURL(raw) != nil {
+		return errors.New("subscription already exists; use update-sub")
+	}
 	var target *store.Subscription
 	if update {
 		target = s.Sub(arg)
@@ -271,6 +278,10 @@ func importSub(ctx context.Context, s *store.Store, update bool, arg, name strin
 	case res == nil || len(res.Nodes) == 0:
 		return errors.New("subscription returned no nodes; saved nodes were not replaced")
 	}
+	if err := process.CheckNodes(ctx, s.CoreBinary, res.Nodes); err != nil {
+		return err
+	}
+	undo := s.Checkpoint()
 	if update {
 		store.ReplaceSubNodes(s, target, res.Nodes)
 	} else {
@@ -279,12 +290,13 @@ func importSub(ctx context.Context, s *store.Store, update bool, arg, name strin
 		}
 		target = s.AddSubscription(name, raw, res.Nodes)
 	}
-	info := res.Info
-	if info == nil {
-		info = &sub.SubscriptionInfo{}
+	if info := res.Info; info != nil {
+		s.UpdateSubMeta(target.ID, info.Upload, info.Download, info.Total, info.Expire, time.Now().Unix())
+	} else {
+		target.LastUpdateUnix = time.Now().Unix()
 	}
-	s.UpdateSubMeta(target.ID, info.Upload, info.Download, info.Total, info.Expire, time.Now().Unix())
 	if err := s.Save(); err != nil {
+		undo()
 		return err
 	}
 	row := struct {

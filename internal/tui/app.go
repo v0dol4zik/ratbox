@@ -826,7 +826,7 @@ func trafficTickCmd(app *App) tea.Cmd {
 		t, err := c.Traffic()
 		msg := trafficTickMsg{traffic: t, err: err, at: time.Now(), epoch: epoch}
 		msg.selection = sequence.Load()
-		if p, perr := c.Proxies(); perr == nil {
+		if p, perr := c.ProxiesContext(context.Background()); perr == nil {
 			msg.autoNow = p[process.AutoTag].Now
 			msg.selectorNow = p[process.SelectorTag].Now
 		}
@@ -963,15 +963,7 @@ func (a *App) selectCmd(node *model.Node, bestMS int) tea.Cmd {
 // syncManagerConfig pushes the current store values (mixed port, core
 // binary) into the manager so restarts use what the settings tab shows.
 func (a *App) syncManagerConfig() {
-	dataDir, _, err := store.DefaultDirs()
-	if err != nil {
-		return
-	}
-	a.mgr.UpdateConfig(process.Config{
-		Binary:    a.store.CoreBinary,
-		MixedPort: a.store.MixedPort,
-		DataDir:   filepath.Join(dataDir, "core"),
-	})
+	a.mgr.UpdateConfig(a.store.CoreBinary, a.store.MixedPort)
 }
 
 // restartCoreCmd rebuilds the running core with the current store state

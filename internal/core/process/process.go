@@ -5,8 +5,10 @@ package process
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -42,6 +44,7 @@ type Manager struct {
 	cfg           Config
 	cmd           *exec.Cmd
 	waitDone      chan struct{} // closed once by the single Wait() owner
+	logCount      uint64
 	logs          []string
 	started       bool
 	startedAtUnix int64
@@ -69,10 +72,10 @@ func NewTestManager(coreBinary, dataDir string) (*Manager, error) {
 // UpdateConfig refreshes the runtime parameters (mixed port, core binary)
 // so a settings change actually applies on the next Start, not only after
 // a full ratbox restart.
-func (m *Manager) UpdateConfig(cfg Config) {
+func (m *Manager) UpdateConfig(binary string, port int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cfg = cfg
+	m.cfg.Binary, m.cfg.MixedPort = binary, port
 }
 
 // Done returns the completion signal for the current child. It is nil
@@ -126,14 +129,21 @@ func (m *Manager) StartedAt() int64 {
 
 // Logs returns a copy of the captured core logs.
 func (m *Manager) Logs() []string {
+	lines, _ := m.LogWindow()
+	return lines
+}
+
+// LogWindow returns the lines and the absolute index of the first retained line.
+func (m *Manager) LogWindow() ([]string, uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]string, len(m.logs))
 	copy(out, m.logs)
-	return out
+	return out, m.logCount - uint64(len(out))
 }
 
 func (m *Manager) log(line string) {
+	m.logCount++
 	m.logs = append(m.logs, line)
 	if len(m.logs) > logCap {
 		m.logs = m.logs[len(m.logs)-logCap:]
@@ -173,25 +183,35 @@ func (m *Manager) Start(opts StartOptions) error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.isRunning() {
+	cfg, running := m.cfg, m.isRunning()
+	m.mu.Unlock()
+	if running {
 		return fmt.Errorf("core already running")
 	}
-	binary, err := resolveBinary(m.cfg.Binary)
+	binary, err := resolveBinary(cfg.Binary)
 	if err != nil {
 		return err
 	}
-	controller, secret, err := freeController()
+	cfg.DataDir, err = filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	controller, secret, err := freeController(cfg.MixedPort, opts.ServicePort)
 	if err != nil {
 		return fmt.Errorf("controller: %w", err)
 	}
 	// Reap only cores matching our exact config path before checking our own
 	// interface; otherwise a recoverable orphan would block every new start.
-	killOrphanCores(m.cfg.DataDir, m.cfg.MixedPort)
+	killOrphanCores(cfg.DataDir, cfg.MixedPort)
 	if opts.Tun {
 		if err := checkTUNConflicts("/sys/class/net"); err != nil {
 			return err
 		}
+	}
+	if len(opts.Nodes) == 0 {
+		return fmt.Errorf("no nodes to start with")
+	}
+	if opts.Tun {
 		if opts.TunAutoRedirect {
 			if err := preflightRedirect(); err != nil {
 				return err
@@ -206,45 +226,58 @@ func (m *Manager) Start(opts StartOptions) error {
 		}
 	}
 
+	if cfg.MixedPort < 1 || cfg.MixedPort > 65535 || opts.ServicePort == cfg.MixedPort {
+		return fmt.Errorf("invalid or conflicting local ports")
+	}
 	if opts.ServicePort == 0 {
-		servicePort, err := freeLocalPort()
+		_, p, _ := net.SplitHostPort(controller)
+		ctrlPort, _ := strconv.Atoi(p)
+		servicePort, err := freeLocalPort(cfg.MixedPort, ctrlPort)
 		if err != nil {
 			return fmt.Errorf("service port: %w", err)
 		}
 		opts.ServicePort = servicePort
 	}
-	m.servicePort = opts.ServicePort
-	cfgJSON, err := BuildConfig(opts, m.cfg.MixedPort, controller, secret, m.cfg.DataDir)
+	cfgJSON, err := BuildConfig(opts, cfg.MixedPort, controller, secret, cfg.DataDir)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(m.cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return err
 	}
-	cfgPath := filepath.Join(m.cfg.DataDir, "sing-box.json")
+	cfgPath := filepath.Join(cfg.DataDir, "sing-box.json")
 	if err := os.WriteFile(cfgPath, cfgJSON, 0o600); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 
 	cmd := exec.Command(binary, "run", "-c", cfgPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("pipe: %w", err)
-	}
+	// os/exec owns the stderr copier. Wait joins that copier before we
+	// close the writer and join the reader, keeping logs launch-local.
+	stderr, writer := io.Pipe()
+	cmd.Stderr = writer
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
+		_ = writer.Close()
+		_ = stderr.Close()
+		_ = os.Remove(cfgPath)
 		return fmt.Errorf("start %s: %w", binary, err)
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.servicePort = opts.ServicePort
 	m.cmd = cmd
 	// Errors and permission diagnostics belong to this launch only. Keeping
 	// previous FATAL lines can misclassify a later, unrelated startup failure.
 	m.logs = nil
+	m.logCount = 0
 	m.started = true
 	m.controller = "http://" + controller
 	m.secret = secret
 	m.startedAtUnix = nowUnix()
 
-	go drainLogs(stderr, m)
+	logsDone := make(chan struct{})
+	go func() { defer close(logsDone); defer stderr.Close(); drainLogs(stderr, m) }()
 	// exactly one goroutine must call cmd.Wait(): two concurrent Wait()
 	// calls race on ProcessState (the -race build aborted the process on
 	// the first stop). Everyone else waits on waitDone instead.
@@ -252,6 +285,9 @@ func (m *Manager) Start(opts StartOptions) error {
 	m.waitDone = waitDone
 	go func() {
 		_ = cmd.Wait()
+		_ = writer.Close()
+		<-logsDone
+		_ = os.Remove(cfgPath)
 		m.mu.Lock()
 		if m.cmd == cmd {
 			m.started = false
@@ -303,33 +339,27 @@ func (m *Manager) Stop() error {
 	}
 }
 
-func (m *Manager) String() string {
-	if m.Running() {
-		return fmt.Sprintf("sing-box pid=%d", m.pid())
-	}
-	return "stopped"
-}
-
-func (m *Manager) pid() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cmd != nil && m.cmd.Process != nil {
-		return m.cmd.Process.Pid
-	}
-	return 0
-}
-
 func resolveBinary(cfgPath string) (string, error) {
-	if cfgPath != "" {
-		if _, err := os.Stat(cfgPath); err == nil {
-			return cfgPath, nil
-		}
-		return "", fmt.Errorf("core binary not found at %s", cfgPath)
+	if cfgPath == "" {
+		cfgPath = "sing-box"
 	}
-	if p, err := exec.LookPath("sing-box"); err == nil {
-		return p, nil
+	bin, err := exec.LookPath(cfgPath)
+	if err != nil {
+		return "", fmt.Errorf("cannot find executable core: %w", err)
 	}
-	return "", fmt.Errorf("sing-box binary not found: install sing-box or set core_binary in the store")
+	bin, err = filepath.Abs(bin)
+	if err != nil {
+		return "", err
+	}
+	bin, err = filepath.EvalSymlinks(bin)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(bin)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return "", fmt.Errorf("core binary must be an executable file")
+	}
+	return bin, nil
 }
 
 // ruRuleSets are the remote rule sets for the RU-bypass profile.
@@ -361,14 +391,29 @@ func BuildConfig(opts StartOptions, mixedPort int, controller, secret, dataDir s
 		selector["default"] = activeTag
 	}
 	outbounds := []map[string]any{selector}
+	found := activeTag == "" || opts.Auto
+	seen := map[string]bool{SelectorTag: true, AutoTag: true, "direct": true}
 	for _, n := range nodes {
+		if n == nil || n.Tag == "" || seen[n.Tag] {
+			return nil, fmt.Errorf("missing or duplicate node tag")
+		}
+		seen[n.Tag] = true
+		if n.Tag == activeTag {
+			found = true
+		}
 		var raw map[string]any
 		if err := json.Unmarshal(n.Outbound, &raw); err != nil {
 			return nil, fmt.Errorf("node %s: %w", n.Tag, err)
 		}
+		if kind, ok := raw["type"].(string); !ok || strings.TrimSpace(kind) == "" {
+			return nil, fmt.Errorf("empty outbound configuration")
+		}
 		raw["tag"] = n.Tag
 		tags = append(tags, n.Tag)
 		outbounds = append(outbounds, raw)
+	}
+	if !found {
+		return nil, fmt.Errorf("selected node is outside the profile")
 	}
 	// keep "direct" selectable so the user can bypass everything;
 	// with auto mode the urltest group is selectable as well
@@ -528,6 +573,27 @@ func ResolveBinaryPath(cfgPath string) (string, error) {
 	return resolveBinary(cfgPath)
 }
 
+func matchesCore(args []string, cfgPath string) bool {
+	return len(args) == 5 && args[4] == "" && filepath.Base(args[0]) == "sing-box" &&
+		args[1] == "run" && args[2] == "-c" && filepath.IsAbs(cfgPath) && args[3] == cfgPath
+}
+
+// CorePresent is a read-only hint for status after an unclean exit.
+// Only the exact supervised command and an existing generated file qualify.
+func CorePresent(dataDir string) bool {
+	absolute, err := filepath.Abs(dataDir)
+	if err != nil {
+		return false
+	}
+	cfg := filepath.Join(absolute, "sing-box.json")
+	if _, err := os.Stat(cfg); err != nil {
+		return false
+	}
+	found := false
+	visitCores(cfg, func(_ int, _ []byte) { found = true })
+	return found
+}
+
 // killOrphanCores finds leftover sing-box processes started by a previous
 // ratbox run (identified by our generated config path) and terminates them
 // so a fresh start can bind its ports. A crashed/killed TUI leaves the
@@ -535,6 +601,36 @@ func ResolveBinaryPath(cfgPath string) (string, error) {
 // mixed port.
 func killOrphanCores(dataDir string, mixedPort int) {
 	cfgPath := filepath.Join(dataDir, "sing-box.json")
+	recovered := false
+	visitCores(cfgPath, func(pid int, raw []byte) {
+		recovered = true
+		// Give the old core time to clean up its own TUN rules.
+		_ = syscall.Kill(pid, syscall.SIGINT)
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if err := syscall.Kill(pid, 0); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		// Verify identity again before a force kill in case the PID was reused.
+		if current, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil && bytes.Equal(current, raw) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	if !recovered || mixedPort <= 0 {
+		return
+	}
+	for range 20 {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", mixedPort))
+		if err == nil {
+			_ = ln.Close()
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func visitCores(cfgPath string, visit func(int, []byte)) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return
@@ -549,51 +645,10 @@ func killOrphanCores(dataDir string, mixedPort int) {
 			continue
 		}
 		args := strings.Split(string(raw), "\x00")
-		if len(args) == 0 || args[0] == "" {
+		if !matchesCore(args, cfgPath) {
 			continue
 		}
-		base := filepath.Base(args[0])
-		if base != "sing-box" {
-			continue
-		}
-		// must be "sing-box run -c <our config>"
-		ours := false
-		for i, a := range args {
-			if a == "-c" && i+1 < len(args) && args[i+1] == cfgPath {
-				ours = true
-				break
-			}
-		}
-		if !ours {
-			continue
-		}
-		// Give sing-box time to remove its TUN rules instead of leaving
-		// stale routing state after every orphan recovery.
-		_ = syscall.Kill(pid, syscall.SIGINT)
-		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
-			if err := syscall.Kill(pid, 0); err != nil {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		// Re-check identity before a force kill: the original PID may have
-		// exited and been recycled while waiting.
-		if current, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline")); err == nil && bytes.Equal(current, raw) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
-	}
-	// wait for the mixed port to actually become free (SO_REUSE-less cores)
-	if mixedPort <= 0 {
-		return
-	}
-	addr := fmt.Sprintf("127.0.0.1:%d", mixedPort)
-	for i := 0; i < 20; i++ {
-		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err != nil {
-			return // port is free
-		}
-		_ = c.Close()
-		time.Sleep(100 * time.Millisecond)
+		visit(pid, raw)
 	}
 }
 
@@ -623,16 +678,18 @@ func RunSetCapsSudo(binary string, password []byte) error {
 			return fmt.Errorf("sh not found")
 		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	script := GrantScript(setcap, binary)
 	// 1) try without touching the password reader: cached ticket / NOPASSWD
-	if err := exec.Command(sudo, "-n", sh, "-c", script).Run(); err == nil {
+	if err := exec.CommandContext(ctx, sudo, "-n", sh, "-c", script).Run(); err == nil {
 		for i := range password {
 			password[i] = 0
 		}
 		return nil
 	}
 	// 2) feed the password via stdin (-S), empty prompt (-p)
-	cmd := exec.Command(sudo, "-S", "-p", "", sh, "-c", script)
+	cmd := exec.CommandContext(ctx, sudo, "-S", "-p", "", sh, "-c", script)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -653,7 +710,7 @@ func RunSetCapsSudo(binary string, password []byte) error {
 	}()
 	copy(pwb, password)
 	pwb[len(password)] = '\n'
-	_, _ = stdin.Write(pwb)
+	_, writeErr := stdin.Write(pwb)
 	_ = stdin.Close()
 	for i := range pwb {
 		pwb[i] = 0
@@ -663,6 +720,12 @@ func RunSetCapsSudo(binary string, password []byte) error {
 		password[i] = 0 // cleared; copy for -n path above cleared too
 	}
 	password = nil
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if writeErr != nil && waitErr == nil {
+		return fmt.Errorf("sudo input: %w", writeErr)
+	}
 	if waitErr != nil {
 		return fmt.Errorf("%s", firstLine(out.String()))
 	}

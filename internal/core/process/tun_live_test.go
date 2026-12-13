@@ -24,11 +24,11 @@ func TestLiveTUN(t *testing.T) {
 	}
 	path, err := store.DefaultPath()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture setup or core operation failed")
 	}
-	st, err := store.Load(path)
+	st, err := store.ReadSnapshot(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture setup or core operation failed")
 	}
 	opts := StartOptions{Tun: true, Nodes: st.Nodes, TunStack: os.Getenv("RATBOX_TUN_STACK")}
 	if n := st.Node(st.ActiveNodeID); n != nil {
@@ -46,7 +46,7 @@ func TestLiveTUN(t *testing.T) {
 			t.Fatal("RATBOX_TEST_NODE not found")
 		}
 	}
-	t.Logf("testing node %q, stack %q (store is read-only)", opts.ActiveTag, opts.TunStack)
+	t.Logf("testing host TUN, stack %q (store is read-only)", opts.TunStack)
 	if st.ActiveSubID != "" {
 		opts.Nodes = nil
 		for _, n := range st.Nodes {
@@ -57,17 +57,14 @@ func TestLiveTUN(t *testing.T) {
 	}
 	mgr, err := NewTestManager(st.CoreBinary, t.TempDir())
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture setup or core operation failed")
 	}
 	if err := mgr.Start(opts); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture setup or core operation failed")
 	}
 	defer func() {
 		if err := mgr.Stop(); err != nil {
 			t.Error(err)
-		}
-		for _, l := range mgr.Logs() {
-			t.Log(l)
 		}
 	}()
 	api := clash.New(mgr.Controller(), mgr.Secret())
@@ -82,10 +79,6 @@ func TestLiveTUN(t *testing.T) {
 	if !ready {
 		t.Fatal("API not ready")
 	}
-	for _, args := range [][]string{{"route", "get", "1.1.1.1"}, {"rule", "show"}, {"route", "show", "table", "12334"}} {
-		out, err := exec.Command("ip", args...).CombinedOutput()
-		t.Logf("ip %v: %s (%v)", args, out, err)
-	}
 	stats := func() {
 		for _, name := range []string{"rx_bytes", "tx_bytes"} {
 			b, _ := os.ReadFile(filepath.Join("/sys/class/net", TunName, "statistics", name))
@@ -98,12 +91,12 @@ func TestLiveTUN(t *testing.T) {
 	probeErr := VerifyTUNIngress(probeCtx, api)
 	probeCancel()
 	if probeErr != nil {
-		t.Errorf("ingress: %v", probeErr)
+		t.Error("ingress check failed")
 	}
 	stats()
 	before, err := api.Traffic()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture setup or core operation failed")
 	}
 	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	defer tr.CloseIdleConnections()
@@ -116,11 +109,11 @@ func TestLiveTUN(t *testing.T) {
 		start := time.Now()
 		pr, pe := proxyClient.Get(u)
 		if pe != nil {
-			t.Logf("mixed %s: %v after %v", u, pe, time.Since(start))
+			t.Logf("mixed %s failed after %v", u, time.Since(start))
 		} else {
-			body, readErr := io.ReadAll(io.LimitReader(pr.Body, 4096))
+			_, readErr := io.ReadAll(io.LimitReader(pr.Body, 4096))
 			pr.Body.Close()
-			t.Logf("mixed %s: HTTP %d in %v, body=%s err=%v", u, pr.StatusCode, time.Since(start), body, readErr)
+			t.Logf("mixed %s: HTTP %d in %v, read OK=%t", u, pr.StatusCode, time.Since(start), readErr == nil)
 		}
 		before, _ = api.Traffic()
 		start = time.Now()
@@ -128,21 +121,21 @@ func TestLiveTUN(t *testing.T) {
 		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 		resp, err := hc.Do(req)
 		if err != nil {
-			t.Errorf("%s: %v", u, err)
+			t.Errorf("%s failed", u)
 		} else {
-			b, e := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_, e := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			t.Logf("%s: %d body=%s err=%v", u, resp.StatusCode, b, e)
+			t.Logf("%s: %d read OK=%t", u, resp.StatusCode, e == nil)
 		}
 		cancel()
 		t.Logf("TUN elapsed: %v", time.Since(start))
 		stats()
 		after, err := api.Traffic()
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("fixture setup or core operation failed")
 		}
 		if after.DownloadTotal <= before.DownloadTotal {
-			t.Errorf("TUN request did not register in this core: before=%+v after=%+v; another client may be intercepting traffic", before, after)
+			t.Errorf("TUN request did not register in this core: before=%+v after=%+v", before, after)
 		}
 	}
 
@@ -152,10 +145,10 @@ func TestLiveTUN(t *testing.T) {
 	// comparison. All bytes are locally generated, never user files.
 	upload := filepath.Join(t.TempDir(), "up")
 	if err := os.WriteFile(upload, make([]byte, 1024*1024), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatal("fixture setup or core operation failed")
 	}
 	curlTiming := func(label, proxy string, args ...string) {
-		base := []string{"--noproxy", "", "-sS", "--max-time", "20", "-o", "/dev/null",
+		base := []string{"-q", "--noproxy", "", "-sS", "--max-time", "20", "-o", "/dev/null",
 			"-w", "%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer} total=%{time_total} down=%{speed_download} up=%{speed_upload}"}
 		if proxy != "" {
 			base = append(base, "--proxy", proxy)
@@ -163,8 +156,11 @@ func TestLiveTUN(t *testing.T) {
 		start := time.Now()
 		argv := append([]string{}, base...)
 		argv = append(argv, args...)
+		if proxy == "" {
+			argv[2] = "*"
+		}
 		cmd := exec.Command("curl", argv...)
-		out, err := cmd.CombinedOutput()
+		out, err := cmd.Output()
 		t.Logf("%s: %s (%v, elapsed %v)", label, strings.TrimSpace(string(out)), err, time.Since(start))
 	}
 	mixed := fmt.Sprintf("http://127.0.0.1:%d", mgr.cfg.MixedPort)
@@ -177,7 +173,7 @@ func TestLiveTUN(t *testing.T) {
 	}
 	for _, host := range []string{"www.youtube.com", "github.com", "en.wikipedia.org", "www.cloudflare.com"} {
 		start := time.Now()
-		out, err := exec.Command("getent", "ahostsv4", host).CombinedOutput()
-		t.Logf("dns %s via system resolver: %v (%v): %s", host, err, time.Since(start), strings.TrimSpace(string(out)))
+		err := exec.Command("getent", "ahostsv4", host).Run()
+		t.Logf("system resolver success=%t (%v)", err == nil, time.Since(start))
 	}
 }

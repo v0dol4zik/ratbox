@@ -57,8 +57,6 @@ func tunForeignCapture(rules string) string {
 	if !strings.Contains(rules, "fwmark 0x2023") && !strings.Contains(rules, "fwmark 0x2024") {
 		return ""
 	}
-	// Our own core does not enable auto_redirect in production, so any such
-	// rule set belongs to another client that also owns the shared nft table.
 	return "TUN warning: policy rules use sing-box default marks; another client's interception may be active (rules alone do not prove capture)"
 }
 

@@ -53,6 +53,11 @@ func TestRedirectPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("RATBOX_TEST_EXIT", "1")
+	t.Setenv("RATBOX_TEST_TABLES", "nft: Error: inspection failed")
+	if err := preflightRedirect(); err == nil || errors.Is(err, ErrTUNAdminRequired) {
+		t.Fatal("nft failure caused authorization prompt")
+	}
+	t.Setenv("RATBOX_TEST_TABLES", "sudo: a password is required")
 	if err := preflightRedirect(); !errors.Is(err, ErrTUNAdminRequired) {
 		t.Fatalf("missing admin prompt: %v", err)
 	}

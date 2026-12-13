@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
 	"net"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -13,31 +16,51 @@ func nowUnix() int64 { return time.Now().Unix() }
 
 func after5s() <-chan time.Time { return time.After(5 * time.Second) }
 
-// drainLogs reads core stderr into the log ring buffer.
-func freeLocalPort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+func freeLocalPort(exclude ...int) (int, error) {
+	for {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		if !slices.Contains(exclude, port) {
+			return port, nil
+		}
 	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-func drainLogs(r interface{ Read([]byte) (int, error) }, m *Manager) {
-	scanner := bufio.NewScanner(bufio.NewReader(r))
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
+// Limit each stored line but keep consuming the pipe after an oversized line.
+func drainLogs(r io.Reader, m *Manager) {
+	input := bufio.NewReaderSize(r, 64<<10)
+	var line strings.Builder
+	const limit = 1 << 20
+	for {
+		part, more, err := input.ReadLine()
+		if err != nil {
+			return
+		}
+		if line.Len() < limit {
+			line.Write(part[:min(len(part), limit-line.Len())])
+		}
+		if more {
+			continue
+		}
 		m.mu.Lock()
-		m.log(scanner.Text())
+		m.log(line.String())
 		m.mu.Unlock()
+		line.Reset()
 	}
 }
 
 // freeController picks a free localhost port for the clash api
 // (starting from the conventional 9090) and a random secret.
-func freeController() (addr, secret string, err error) {
+func freeController(exclude ...int) (addr, secret string, err error) {
 	var port int
 	for p := 9090; p < 9090+100; p++ {
+		if slices.Contains(exclude, p) {
+			continue
+		}
 		ln, lerr := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p))
 		if lerr != nil {
 			continue
@@ -47,12 +70,10 @@ func freeController() (addr, secret string, err error) {
 		break
 	}
 	if port == 0 {
-		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
-		if lerr != nil {
-			return "", "", lerr
+		port, err = freeLocalPort(exclude...)
+		if err != nil {
+			return "", "", err
 		}
-		port = ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
 	}
 	b := make([]byte, 16)
 	if _, err = rand.Read(b); err != nil {

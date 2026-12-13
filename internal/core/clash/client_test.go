@@ -55,3 +55,18 @@ func TestConnectionsDeadline(t *testing.T) {
 		t.Fatal("deadline ignored")
 	}
 }
+
+func TestMissingAPIFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("{}")) }))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	if _, err := c.Version(); err == nil {
+		t.Error("empty readiness response")
+	}
+	if _, err := c.ProxiesContext(t.Context()); err == nil {
+		t.Error("missing proxy map")
+	}
+	if _, err := c.ProbeDelay(t.Context(), "fixture"); err == nil {
+		t.Error("missing delay treated as 0 ms")
+	}
+}
