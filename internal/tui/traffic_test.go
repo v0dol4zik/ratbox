@@ -40,8 +40,8 @@ func TestSubMetaView(t *testing.T) {
 		t.Fatalf("fresh view: %q", view)
 	}
 	nearly := &store.Subscription{TrafficTotal: 100, UploadTotal: 95, DownloadTotal: 0,
-		ExpireUnix: time.Now().Add(24 * time.Hour).Unix()}
-	if view := subMetaView(nearly); !strings.Contains(view, "1d left") {
+		ExpireUnix: time.Now().Add(30 * time.Minute).Unix()}
+	if view := subMetaView(nearly); !strings.Contains(view, "<1h left") {
 		t.Fatalf("expiring view: %q", view)
 	}
 	expired := &store.Subscription{ExpireUnix: time.Now().Add(-time.Hour).Unix()}

@@ -33,33 +33,41 @@ func testApp(nodes []*model.Node, activeID string) *App {
 	return New(s, process.NewManager(process.Config{}))
 }
 
-func TestRenderNodesActiveBar(t *testing.T) {
+func TestRenderNodesCursorAndActiveMarkers(t *testing.T) {
 	a := testApp(testNodes(), "a")
-	a.running = true // the gray bar means "connected through this node now"
+	a.running = true
 	a.width, a.height = 80, 12
-	out := a.renderNodes(10)
+	a.nodeIdx = 1
+	lines := strings.Split(a.renderNodes(10), "\n")
+	if !strings.Contains(lines[1], "●") || strings.Contains(lines[1], "›") {
+		t.Fatalf("active row must have a marker but no cursor: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "›") || strings.Contains(lines[2], "●") {
+		t.Fatalf("cursor must not imply a live selection: %q", lines[2])
+	}
+	a.nodeIdx = 0
+	if row := strings.Split(a.renderNodes(10), "\n")[1]; !strings.Contains(row, "›") || !strings.Contains(row, "●") {
+		t.Fatalf("active node under cursor needs both markers: %q", row)
+	}
+}
 
-	var activeLine string
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "●") {
-			activeLine = line
-			break
-		}
+func TestRenderLiveSelectorWinsOverRememberedMode(t *testing.T) {
+	a := testApp(testNodes(), "a")
+	a.width, a.running, a.store.AutoMode = 80, true, true
+	a.selectorNow, a.autoNow = process.AutoTag, "Beta"
+	if got := strings.Split(a.renderNodes(10), "\n")[2]; !strings.Contains(got, "●") {
+		t.Fatalf("auto target lost its marker: %q", got)
 	}
-	if activeLine == "" {
-		t.Fatal("the active node row has no ● marker")
+	if !strings.Contains(a.renderHeader(), "Auto → Beta") {
+		t.Fatal("header does not name the live auto target")
 	}
-	if !strings.Contains(activeLine, "Alpha") {
-		t.Fatal("the active row does not show the node name")
+	a.selectorNow = "Alpha"
+	if !strings.Contains(a.renderHeader(), "Via Alpha") {
+		t.Fatal("manual selector override is still shown as auto")
 	}
-	if w := lipgloss.Width(activeLine); w != 80 {
-		t.Fatalf("the active row bar must span the full width, got %d", w)
-	}
-	// inactive rows keep the compact layout (no full-width padding)
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "Beta") && lipgloss.Width(line) == 80 {
-			t.Fatal("inactive rows must not be padded to the full width")
-		}
+	a.resetClient()
+	if a.selectorNow != "" || a.autoNow != "" {
+		t.Fatal("new session inherits the old selector")
 	}
 }
 
@@ -81,8 +89,6 @@ func TestRenderNodesCursorBarAlwaysVisible(t *testing.T) {
 }
 
 func TestRenderNodesStoppedCoreHollowMarker(t *testing.T) {
-	// After the VPN is stopped the remembered node must not keep its bar:
-	// a lingering gray row reads as a stuck cursor. Only a quiet hollow ○.
 	a := testApp(testNodes(), "a")
 	a.running = false
 	a.width, a.height = 80, 12
@@ -96,8 +102,8 @@ func TestRenderNodesStoppedCoreHollowMarker(t *testing.T) {
 			if !strings.Contains(line, "○") {
 				t.Fatal("the hollow remembered-node marker is missing")
 			}
-			if lipgloss.Width(line) == 80 {
-				t.Fatal("a stopped core must not paint the full-width bar")
+			if strings.Contains(line, "›") {
+				t.Fatal("the remembered node must not look like the cursor")
 			}
 			return
 		}
@@ -179,7 +185,7 @@ func TestCancelledSweepKeepsLastCompleteResults(t *testing.T) {
 	if a.latency["Alpha"] != 20 || len(a.latency) != 1 {
 		t.Fatalf("cancelled sweep published partial results: %v", a.latency)
 	}
-	if got := a.renderNodes(10); !strings.Contains(got, "20 ms") {
+	if got, _ := a.nodeLatency("Alpha"); got != "20 ms" {
 		t.Fatalf("cancelled sweep did not restore the previous result: %q", got)
 	}
 }
@@ -218,7 +224,7 @@ func TestTemporaryCoreProbesStreamProgress(t *testing.T) {
 	if next == nil || !strings.Contains(a.renderFooter(), "1/2") || len(a.latency) != 0 {
 		t.Fatal("temporary-core sweep did not report progress without committing partial results")
 	}
-	if got := a.renderNodes(10); !strings.Contains(got, "42 ms") {
+	if got, _ := a.nodeLatency("Alpha"); got != "42 ms" {
 		t.Fatalf("temporary-core probe result was not shown as soon as it arrived: %q", got)
 	}
 	close(unblock)
@@ -366,10 +372,10 @@ func TestRenderHeaderResponsive(t *testing.T) {
 				t.Fatalf("width %d: header line width = %d", width, got)
 			}
 		}
-		if width == 60 && strings.Contains(lines[1], "profile:") {
+		if width == 60 && strings.Contains(lines[1], "Profile:") {
 			t.Fatal("compact header must omit the secondary profile field")
 		}
-		if width == 120 && !strings.Contains(lines[1], "profile: Personal") {
+		if width == 120 && !strings.Contains(lines[1], "Profile: Personal") {
 			t.Fatal("wide header lost its profile field")
 		}
 	}
@@ -378,26 +384,34 @@ func TestRenderHeaderResponsive(t *testing.T) {
 func TestRenderTabsActiveBackground(t *testing.T) {
 	a := testApp(testNodes(), "")
 	out := a.renderTabs()
-	if !strings.Contains(out, tabActiveStyle.Render(" NODES ")) {
+	if !strings.Contains(out, tabActiveStyle.Render(" 1 Nodes ")) {
 		t.Fatal("active tab does not use the accented background style")
 	}
 }
 
-func TestNodeLayoutHidesEndpointBelowNinetyColumns(t *testing.T) {
-	if getNodeLayout(80).showAddr {
-		t.Fatal("endpoint column must be hidden at width 80")
-	}
-	if !getNodeLayout(120).showAddr {
-		t.Fatal("endpoint column must be visible at width 120")
-	}
+func TestNodeLayoutShowsOnlyCursorDetailsAtWideWidths(t *testing.T) {
 	a := testApp(testNodes(), "a")
-	a.width = 80
-	if out := a.renderNodes(10); strings.Contains(out, "ENDPOINT") || strings.Contains(out, "192.0.2.1") {
-		t.Fatal("compact node list leaked the endpoint column")
+	a.store.Nodes[1].SubID = "sub"
+	a.store.Subs = []*store.Subscription{{ID: "sub", Name: "Demo subscription"}}
+	a.nodeIdx = 1
+	for _, width := range []int{60, 80} {
+		a.width = width
+		out := a.renderNodes(10)
+		if strings.Contains(out, "NODE DETAILS") || strings.Contains(out, "192.0.2.") {
+			t.Fatalf("width %d: compact node list displays an address", width)
+		}
+		if hasProtocol := strings.Contains(out, "PROTOCOL"); hasProtocol != (width == 80) {
+			t.Fatalf("width %d: unexpected protocol column: %v", width, hasProtocol)
+		}
 	}
 	a.width = 120
-	if out := a.renderNodes(10); !strings.Contains(out, "ENDPOINT") || !strings.Contains(out, "192.0.2.1") {
-		t.Fatal("wide node list lost the endpoint column")
+	out := a.renderNodes(10)
+	if !strings.Contains(out, "NODE DETAILS") || !strings.Contains(out, "192.0.2.2:443") ||
+		!strings.Contains(out, "Demo subscription") || strings.Contains(out, "192.0.2.1") {
+		t.Fatalf("details must belong to the cursor, not the live node: %q", out)
+	}
+	if short := a.renderNodes(3); strings.Contains(short, "NODE DETAILS") {
+		t.Fatal("details should not open on short terminals")
 	}
 }
 
@@ -411,7 +425,7 @@ func TestRenderNodesScrollIndicatorsKeepCursor(t *testing.T) {
 	a.width = 80
 	a.nodeIdx = 4
 	out := a.renderNodes(5) // one header, three nodes, one scroll line
-	if !strings.Contains(out, "↑ 2 more") || !strings.Contains(out, "↓ 3 more") {
+	if !strings.Contains(out, "3–5 of 8 nodes") {
 		t.Fatalf("missing scroll context: %q", out)
 	}
 	for _, line := range strings.Split(out, "\n") {
@@ -438,22 +452,48 @@ func TestTrafficUsageBar(t *testing.T) {
 func TestRenderLogsLevelColorAndFollowState(t *testing.T) {
 	prefix := "2026-12-01 12:00:00 "
 	line := prefix + "ERROR synthetic failure"
-	want := dimStyle.Render(prefix) + errStyle.Render("ERROR") + normalStyle.Render(" synthetic failure")
+	want := dimStyle.Render(prefix) + errStyle.Bold(true).Render("ERROR") + normalStyle.Render(" synthetic failure")
 	if got := colorLogLine(line); got != want {
 		t.Fatalf("log coloring must affect timestamp and level only: %q", got)
 	}
 
 	a := testApp(testNodes(), "")
-	a.width = 80
+	a.width, a.height, a.view = 80, 11, ViewLogs
 	for i := 0; i < 10; i++ {
 		a.mgr.LogDiagnostic(fmt.Sprintf("synthetic message %d", i))
 	}
-	if out := a.renderLogs(4); !strings.Contains(out, "paused") {
-		t.Fatal("scrolled-back logs must be marked paused")
+	if out := a.renderLogs(4); !strings.Contains(out, "Following") || !strings.Contains(out, "message 9") {
+		t.Fatal("logs should open at the tail")
 	}
-	a.logOffset = 7
-	if out := a.renderLogs(4); !strings.Contains(out, "following") {
-		t.Fatal("latest logs must be marked following")
+	a.handleKey(testKey('g'))
+	a.mgr.LogDiagnostic("tail only")
+	if out := a.renderLogs(4); !strings.Contains(out, "Paused") ||
+		!strings.Contains(out, "message 0") || strings.Contains(out, "tail only") {
+		t.Fatal("scrolling back must pause the viewport even as new lines arrive")
+	}
+	a.handleKey(testKey('G'))
+	a.mgr.LogDiagnostic("newest")
+	if out := a.renderLogs(4); !strings.Contains(out, "Following") || !strings.Contains(out, "newest") {
+		t.Fatal("jump to end must follow subsequent log lines")
+	}
+	if got := colorLogLine("proxy name contains ERROR in the middle"); got != "proxy name contains ERROR in the middle" {
+		t.Fatalf("message text must not be styled as a log level: %q", got)
+	}
+}
+
+func TestConfigGroupsAndKeepsShortViewportCursor(t *testing.T) {
+	a := testApp(testNodes(), "")
+	a.width = 60
+	out := a.renderSettings(12)
+	if !strings.Contains(out, "NETWORK") || !strings.Contains(out, "STARTUP") ||
+		strings.Index(out, "Local proxy port") > strings.Index(out, "STARTUP") ||
+		strings.Index(out, "Start on launch") < strings.Index(out, "STARTUP") {
+		t.Fatalf("settings are not grouped by purpose: %q", out)
+	}
+	a.setIdx = setCoreBinary
+	lines := strings.Split(a.renderSettings(2), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[1], "›") || !strings.Contains(lines[1], "Core binary") {
+		t.Fatalf("short settings viewport lost its cursor: %q", lines)
 	}
 }
 
@@ -499,7 +539,7 @@ func TestInputDialogMasksAndFitsLongUnicodeInput(t *testing.T) {
 }
 
 func TestViewFitsResponsiveWidths(t *testing.T) {
-	for _, width := range []int{60, 80, 120} {
+	for _, width := range []int{32, 60, 80, 120} {
 		for _, view := range []int{ViewNodes, ViewSubs, ViewLogs, ViewSettings} {
 			t.Run(fmt.Sprintf("width_%d_view_%d", width, view), func(t *testing.T) {
 				nodes := testNodes()
@@ -518,9 +558,16 @@ func TestViewFitsResponsiveWidths(t *testing.T) {
 				a.store.ActiveSubID = "sub"
 				a.store.CoreBinary = "/opt/" + strings.Repeat("sing-box-", 12)
 				a.mgr.LogDiagnostic("synthetic log " + strings.Repeat("detail ", 30))
-				for _, line := range strings.Split(a.View(), "\n") {
-					if got := lipgloss.Width(line); got > width {
-						t.Fatalf("line is %d cells wide at width %d: %q", got, width, line)
+				for _, height := range []int{8, 12, 24} {
+					a.height = height
+					lines := strings.Split(a.View(), "\n")
+					if len(lines) != height {
+						t.Fatalf("view is %d rows tall, want %d", len(lines), height)
+					}
+					for _, line := range lines {
+						if got := lipgloss.Width(line); got > width {
+							t.Fatalf("line is %d cells wide at width %d: %q", got, width, line)
+						}
 					}
 				}
 			})

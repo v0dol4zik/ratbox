@@ -9,33 +9,26 @@ import (
 )
 
 var (
-	titleStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	dimStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	accentColor    = lipgloss.AdaptiveColor{Light: "24", Dark: "110"}
+	cursorColor    = lipgloss.AdaptiveColor{Light: "153", Dark: "24"}
 	normalStyle    = lipgloss.NewStyle()
-	activeStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	selectedStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("220"))
-	errStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	okStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
-	warnStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	helpStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	softStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
-	headerStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	tabActiveStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("252")).Background(lipgloss.Color(cursorRowBg))
-	panelStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(cursorRowBg)).Padding(0, 1)
-	// rowBarStyle highlights the active node row: a dark full-width bar so
-	// the connected server is findable at a glance while scanning latencies.
-	rowBarStyle = lipgloss.NewStyle().Background(lipgloss.Color(activeRowBg))
-	// cursorBarStyle highlights the cursor row on every screen: a blue bar
-	// distinct from the active node's gray one, so scrolling a long list
-	// never loses the cursor position.
-	cursorBarStyle = lipgloss.NewStyle().Background(lipgloss.Color(cursorRowBg))
+	titleStyle     = normalStyle.Bold(true).Foreground(accentColor)
+	dimStyle       = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "240", Dark: "249"})
+	errStyle       = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "124", Dark: "210"})
+	okStyle        = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "22", Dark: "114"})
+	warnStyle      = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "94", Dark: "222"})
+	helpStyle      = dimStyle
+	headerStyle    = normalStyle
+	tabActiveStyle = normalStyle.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "17", Dark: "231"}).Background(cursorColor)
+	panelStyle     = normalStyle.Border(lipgloss.RoundedBorder()).BorderForeground(accentColor).Padding(0, 1)
 )
 
-// activeRowBg is the background color of the active node's row bar.
-const activeRowBg = "236"
-
-// cursorRowBg is the background color of the cursor's row bar.
-const cursorRowBg = "24"
+func rowCell(s string, style lipgloss.Style, cursor bool) string {
+	if cursor {
+		style = style.Background(cursorColor).ColorWhitespace(true)
+	}
+	return style.Render(s)
+}
 
 func padRight(s string, w int) string {
 	if w <= 0 {

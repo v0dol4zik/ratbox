@@ -43,6 +43,7 @@ type App struct {
 	nodeIdx   int
 	subIdx    int
 	logOffset int
+	logPaused bool
 
 	tunIngress string // empty, checking, verified, warning; independent of core liveness
 	running    bool
@@ -86,7 +87,8 @@ type App struct {
 	inputMasked bool // hide characters (sudo password)
 	inputSubmit func(string) tea.Cmd
 
-	autoNow string
+	autoNow     string
+	selectorNow string
 
 	setIdx       int // settings cursor
 	sudoAttempts int
@@ -111,11 +113,13 @@ func New(st *store.Store, mgr *process.Manager) *App {
 // ---------------------------------------------------------------------------
 
 type trafficTickMsg struct {
-	traffic clash.Traffic
-	err     error
-	autoNow string
-	at      time.Time
-	epoch   uint64
+	traffic     clash.Traffic
+	err         error
+	autoNow     string
+	selectorNow string
+	selection   uint64
+	at          time.Time
+	epoch       uint64
 }
 
 type delayMsg struct {
@@ -470,8 +474,8 @@ const (
 	setTun = iota
 	setAuto
 	setProfile
-	setAutostart
 	setMixedPort
+	setAutostart
 	setCoreBinary
 	settingsRows
 )
@@ -817,13 +821,14 @@ func trafficTickCmd(app *App) tea.Cmd {
 		return nil
 	}
 	epoch := app.trafficEpoch
+	sequence := &app.selectSeq
 	return tea.Tick(refreshInterval, func(time.Time) tea.Msg {
 		t, err := c.Traffic()
 		msg := trafficTickMsg{traffic: t, err: err, at: time.Now(), epoch: epoch}
+		msg.selection = sequence.Load()
 		if p, perr := c.Proxies(); perr == nil {
-			if pr, ok := p[process.AutoTag]; ok {
-				msg.autoNow = pr.Now
-			}
+			msg.autoNow = p[process.AutoTag].Now
+			msg.selectorNow = p[process.SelectorTag].Now
 		}
 		return msg
 	})
@@ -1005,6 +1010,7 @@ func (a *App) resetClient() {
 	a.trafficEpoch++
 	a.selectSeq.Add(1)
 	a.tunIngress = ""
+	a.autoNow, a.selectorNow = "", ""
 	a.rateUp, a.rateDown = 0, 0
 	a.traffic = clash.Traffic{}
 	a.trafficAt = time.Now()
@@ -1065,7 +1071,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.epoch != a.trafficEpoch {
 			return a, nil // old tick must not update or spawn a second timer chain
 		}
-		a.autoNow = m.autoNow
+		if m.selection == a.selectSeq.Load() && m.selectorNow != "" {
+			a.autoNow, a.selectorNow = m.autoNow, m.selectorNow
+		}
 		// the core may die outside of our control (crash, kill, port conflict);
 		// the tick is a cheap watchdog
 		if a.running && !a.mgr.Running() {
@@ -1395,6 +1403,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.store.ActiveNodeID = m.nodeID
+		a.selectorNow = m.tag
+		a.selectSeq.Add(1) // discard polls issued before this switch was acknowledged
 		if err := a.store.Save(); err != nil {
 			a.status, a.statusErr = "save failed: "+err.Error(), true
 			return a, nil
@@ -1774,21 +1784,20 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.view = ViewNodes
 		}
 	case ViewLogs:
-		lines := a.mgr.Logs()
-		maxOff := maxInt(0, len(lines)-visibleLogLines(a.height))
+		maxOff := maxInt(0, len(a.mgr.Logs())-logRows(a.bodyHeight()))
+		offset := a.logStart(maxOff)
 		switch normKey(k) {
 		case "up", "k":
-			if a.logOffset > 0 {
-				a.logOffset--
+			if offset > 0 {
+				a.logOffset, a.logPaused = offset-1, true
 			}
 		case "down", "j":
-			if a.logOffset < maxOff {
-				a.logOffset++
-			}
+			a.logOffset = minInt(offset+1, maxOff)
+			a.logPaused = a.logOffset < maxOff
 		case "g":
-			a.logOffset = 0
+			a.logOffset, a.logPaused = 0, maxOff > 0
 		case "G":
-			a.logOffset = maxOff
+			a.logOffset, a.logPaused = 0, false
 		}
 	}
 	return a, nil
@@ -1969,12 +1978,4 @@ func parseSubInput(raw string) (name, subURL string) {
 		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 	}
 	return "", raw
-}
-
-func visibleLogLines(height int) int {
-	h := height - 7
-	if h < 1 {
-		h = 1
-	}
-	return h
 }

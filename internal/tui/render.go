@@ -2,12 +2,14 @@ package tui
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/v0dol4zik/ratbox/internal/core/process"
+	"github.com/v0dol4zik/ratbox/internal/model"
 	"github.com/v0dol4zik/ratbox/internal/store"
 	"github.com/v0dol4zik/ratbox/internal/textutil"
 )
@@ -16,8 +18,7 @@ func (a *App) View() string {
 	if a.width == 0 {
 		return "loading…"
 	}
-	// Two header lines, one tab line, and a footer with a separating blank line.
-	bodyHeight := maxInt(1, a.height-3-a.footerHeight())
+	bodyHeight := a.bodyHeight()
 	var body string
 	switch a.view {
 	case ViewNodes:
@@ -32,7 +33,22 @@ func (a *App) View() string {
 	if a.helpActive {
 		body = a.renderHelp(bodyHeight)
 	}
-	return strings.Join([]string{a.renderHeader(), a.renderTabs(), body, a.renderFooter()}, "\n")
+	// Keep status and key hints anchored even on sparse tabs.
+	lines := strings.Split(body, "\n")
+	if len(lines) > bodyHeight {
+		lines = lines[:bodyHeight]
+	}
+	body = strings.Join(lines, "\n") + strings.Repeat("\n", bodyHeight-len(lines))
+	rule := dimStyle.Render(strings.Repeat("─", a.width))
+	// For terminals too short for all the chrome, keep the body and footer.
+	if a.height > 0 && a.height < 4+a.footerHeight()+1 {
+		return body + "\n" + a.renderFooter()
+	}
+	return strings.Join([]string{a.renderHeader(), a.renderTabs(), rule, body, a.renderFooter()}, "\n")
+}
+
+func (a *App) bodyHeight() int {
+	return maxInt(1, a.height-4-a.footerHeight())
 }
 
 type headerSegment struct {
@@ -77,343 +93,392 @@ func renderSegments(width int, separator string, segments []headerSegment) strin
 
 func (a *App) renderHeader() string {
 	width := maxInt(1, a.width)
-	coreState := "○ stopped"
-	stateStyle := errStyle
-	if a.running {
-		coreState = "● running " + humanUptime(a.startedAt)
+	coreState, stateStyle := "○ Core stopped", dimStyle
+	switch {
+	case a.starting:
+		coreState, stateStyle = "… Core starting", warnStyle
+	case a.running:
+		coreState = "● Core running"
 		stateStyle = okStyle
 	}
 	first := []headerSegment{{"ratbox", titleStyle}, {coreState, stateStyle}}
-	if width >= 45 {
-		first = append(first, headerSegment{fmt.Sprintf("proxy :%d", a.store.MixedPort), dimStyle})
-	}
 	if a.store.TunMode {
-		tunText, tunStyle := "tun enabled", warnStyle
+		tunText, tunStyle := "TUN enabled", dimStyle
 		if a.running {
 			switch a.tunIngress {
 			case "checking":
-				tunText = "tun checking"
+				tunText, tunStyle = "TUN checking", warnStyle
 			case "verified":
-				tunText, tunStyle = "tun ingress ok", okStyle
+				tunText, tunStyle = "TUN ingress OK", okStyle
 			case "warning":
-				tunText, tunStyle = "tun unverified", errStyle
+				tunText, tunStyle = "TUN unverified", warnStyle
 			}
 		}
 		first = append(first, headerSegment{tunText, tunStyle})
 	}
 
-	active := "—"
-	if a.store.AutoMode {
-		active = "auto"
-		if a.autoNow != "" {
-			active = "auto → " + a.autoNow
+	target := "No node selected"
+	liveTag, liveAuto := a.liveTarget()
+	switch {
+	case liveAuto && liveTag != "":
+		target = "Auto → " + cleanTag(liveTag)
+	case liveTag != "":
+		target = "Via " + cleanTag(liveTag)
+	case a.store.AutoMode:
+		target = "Mode: Auto"
+	default:
+		if n := a.store.Node(a.store.ActiveNodeID); n != nil {
+			target = "Next: " + cleanTag(n.Tag)
 		}
-	} else if n := a.store.Node(a.store.ActiveNodeID); n != nil {
-		active = n.Tag
 	}
-	active = textutil.Safe(active)
-	active = TruncateVisible(active, maxInt(8, width/3))
-	second := []headerSegment{{"active: " + active, normalStyle}}
-	if a.running {
-		second = append(second, headerSegment{fmt.Sprintf("↑ %s/s ↓ %s/s", humanBytes(a.rateUp), humanBytes(a.rateDown)), dimStyle})
+	profile := "All nodes"
+	if a.store.ActiveSubID != "" {
+		profile = textutil.Safe(a.store.SubName(a.store.ActiveSubID))
 	}
-	if width >= 70 && a.store.ActiveSubID != "" {
-		second = append(second, headerSegment{"profile: " + a.store.SubName(a.store.ActiveSubID), softStyle})
+	second := []headerSegment{{TruncateVisible(target, maxInt(12, width/2)), normalStyle}}
+	if width >= 68 {
+		second = append(second, headerSegment{"Profile: " + TruncateVisible(profile, width/5), dimStyle})
 	}
 	if a.store.RoutingProfile == process.ProfileRUBypass {
 		second = append(second, headerSegment{"RU→direct", warnStyle})
 	}
-	if width >= 100 && a.running {
-		second = append(second, headerSegment{"tot " + humanBytes(a.traffic.UploadTotal+a.traffic.DownloadTotal), dimStyle})
+	if width >= 58 {
+		second = append(second, headerSegment{fmt.Sprintf("Proxy :%d", a.store.MixedPort), dimStyle})
 	}
-	line1 := renderSegments(width, "  ", first)
+	if width >= 100 && a.running && !a.startedAt.IsZero() {
+		second = append(second, headerSegment{"Up " + humanUptime(a.startedAt), dimStyle})
+	}
+	if width >= 112 && a.running {
+		second = append(second, headerSegment{"Total " + humanBytes(a.traffic.UploadTotal+a.traffic.DownloadTotal), dimStyle})
+	}
+	leftWidth := width
+	var traffic string
+	if a.running && width >= 60 {
+		rates := fmt.Sprintf("↑ %s/s  ↓ %s/s", humanBytes(a.rateUp), humanBytes(a.rateDown))
+		if w := lipgloss.Width(rates); width-w >= 38 {
+			traffic = dimStyle.Render(rates)
+			leftWidth -= w + 2
+		} else {
+			second = append(second, headerSegment{rates, dimStyle})
+		}
+	}
+	line1 := renderSegments(leftWidth, "  ", first)
+	if traffic != "" {
+		line1 += strings.Repeat(" ", width-lipgloss.Width(line1)-lipgloss.Width(traffic)) + traffic
+	}
 	line2 := renderSegments(width, "  ", second)
 	return headerStyle.Width(width).MaxWidth(width).Render(line1) + "\n" +
 		headerStyle.Width(width).MaxWidth(width).Render(line2)
 }
 
+// liveTarget reports the selector target, not a connectivity verdict.
+func (a *App) liveTarget() (tag string, auto bool) {
+	if !a.running || a.starting {
+		return "", false
+	}
+	if a.selectorNow != "" {
+		if a.selectorNow == process.AutoTag {
+			return a.autoNow, true
+		}
+		return a.selectorNow, false
+	}
+	if !a.store.AutoMode {
+		if n := a.store.Node(a.store.ActiveNodeID); n != nil {
+			return n.Tag, false
+		}
+	}
+	return "", false
+}
+
 func (a *App) renderTabs() string {
-	names := []string{"nodes", "subs", "logs", "config"}
+	names := []string{"Nodes", "Subs", "Logs", "Config"}
 	var parts []string
 	for i, name := range names {
-		label := " " + name + " "
+		if a.width > 0 && a.width < 36 {
+			name = name[:1]
+		}
+		label := fmt.Sprintf(" %d %s ", i+1, name)
 		if a.view == i {
-			parts = append(parts, tabActiveStyle.Render(" "+strings.ToUpper(name)+" "))
+			parts = append(parts, tabActiveStyle.Render(label))
 			continue
 		}
 		parts = append(parts, dimStyle.Render(label))
 	}
-	return " " + strings.Join(parts, " ")
+	tabs := strings.Join(parts, " ")
+	if a.width > 0 {
+		return normalStyle.MaxWidth(a.width).Render(tabs)
+	}
+	return tabs
 }
 
-// renderSettings draws the vim-style settings menu (opening: :config / :settings).
 func (a *App) renderSettings(height int) string {
-	voff := visibleOffset(a.setIdx, settingsRows, height)
-	showHints := a.width >= 90
-	valueW := maxInt(12, a.width-22)
-	if showHints {
-		valueW = 38
-	}
-	hintW := a.width - valueW - 22
+	width := a.renderWidth()
 	var lines []string
-	header := "  " + dimStyle.Render(padRight("SETTING", 16)+" "+padRight("VALUE", valueW))
-	if showHints && hintW > 5 {
-		header += "  " + dimStyle.Render("DESCRIPTION")
-	}
-	lines = append(lines, header)
-	for i := voff; i < settingsRows; i++ {
-		marker := " "
-		style := normalStyle
-		if i == a.setIdx {
-			marker = ">"
-			style = selectedStyle
-		}
-		var name, val, hint string
+	focus := 0
+	for i := 0; i < settingsRows; i++ {
 		switch i {
 		case setTun:
-			name, hint = "tun_mode", "route all system traffic through the core"
-			val = onOff(a.store.TunMode)
+			lines = append(lines, titleStyle.Render("NETWORK"))
+		case setAutostart:
+			lines = append(lines, titleStyle.Render("STARTUP"))
+		}
+		var name, value string
+		valueStyle := normalStyle
+		switch i {
+		case setTun:
+			name, value = "System tunnel", onOff(a.store.TunMode)
 		case setAuto:
-			name, hint = "auto_mode", "selector always on the fastest node"
-			val = onOff(a.store.AutoMode)
+			name, value = "Auto-select node", onOff(a.store.AutoMode)
 		case setProfile:
-			name, hint = "routing_profile", "global / RU→direct"
+			name, value = "Routing", "Global"
 			if a.store.RoutingProfile == process.ProfileRUBypass {
-				val = "RU→direct"
-			} else {
-				val = "global"
+				value = "RU → direct"
 			}
 		case setAutostart:
-			name, hint = "autostart", "start the core with ratbox"
-			val = onOff(a.store.AutoStart)
+			name, value = "Start on launch", onOff(a.store.AutoStart)
 		case setMixedPort:
-			name, hint = "mixed_port", "local HTTP/SOCKS proxy (enter to change)"
-			val = fmt.Sprintf("%d", a.store.MixedPort)
+			name, value = "Local proxy port", fmt.Sprint(a.store.MixedPort)
 		case setCoreBinary:
-			name, hint = "core_binary", "binary path, enter to change (empty = PATH)"
+			name, value = "Core binary", textutil.Safe(a.store.CoreBinary)
 			if a.store.CoreBinary == "" {
-				val = "(auto)"
-			} else {
-				val = a.store.CoreBinary
+				value, valueStyle = "sing-box (PATH)", dimStyle
 			}
 		}
-		row := " " + style.Render(marker+" "+padRight(name, 16)+" "+padRight(val, valueW))
-		if showHints && hintW > 5 {
-			row += "  " + dimStyle.Render(TruncateVisible(hint, hintW))
+		cursor := i == a.setIdx
+		if cursor {
+			focus = len(lines)
 		}
+		labelW := minInt(21, maxInt(1, width/2))
+		valueW := width - labelW - 3
+		row := rowCell(cursorMark(cursor)+" "+padRight(name, labelW), normalStyle.Bold(cursor), cursor)
+		if valueW > 0 {
+			row += rowCell(" "+padRight(value, valueW), valueStyle, cursor)
+		}
+		row = normalStyle.MaxWidth(width).Render(row)
 		lines = append(lines, row)
 	}
-	return strings.Join(lines, "\n")
+	height = maxInt(1, height)
+	offset := visibleOffset(focus, len(lines), height)
+	return strings.Join(lines[offset:minInt(len(lines), offset+height)], "\n")
 }
 
 func onOff(b bool) string {
 	if b {
-		return okStyle.Render("on")
+		return "● On"
 	}
-	return dimStyle.Render("off")
+	return "○ Off"
 }
 
 type nodeLayout struct {
-	nameW, protoW, addrW, latW int
-	showProto, showAddr        bool
+	nameW, protoW, latW int
 }
 
 func getNodeLayout(width int) nodeLayout {
-	if width <= 0 {
-		width = 80
+	l := nodeLayout{latW: 11}
+	if width >= 70 {
+		l.protoW = 11
 	}
-	l := nodeLayout{latW: 7, showProto: width >= 48, showAddr: width >= 90}
-	if l.showProto {
-		l.protoW = 10
+	if width < 32 {
+		l.latW = 7
 	}
-	if l.showAddr {
-		l.addrW = minInt(32, maxInt(18, width*24/100))
+	l.nameW = maxInt(1, width-4-l.latW)
+	if l.protoW > 0 {
+		l.nameW -= l.protoW + 1
 	}
-	fixed := l.latW + 1
-	if l.showProto {
-		fixed += l.protoW + 1
-	}
-	if l.showAddr {
-		fixed += l.addrW + 1
-	}
-	availableName := maxInt(4, width-2-fixed)
-	// Keep ordinary rows compact; highlighted rows extend the same columns
-	// into a full-width bar without shifting the text.
-	l.nameW = minInt(availableName, maxInt(12, width*38/100))
 	return l
+}
+
+func (a *App) renderWidth() int {
+	if a.width > 0 {
+		return a.width
+	}
+	return 80
+}
+
+func cursorMark(cursor bool) string {
+	if cursor {
+		return "›"
+	}
+	return " "
 }
 
 func (a *App) renderNodes(height int) string {
 	if len(a.store.Nodes) == 0 {
-		return "\n " + titleStyle.Render("No nodes yet") +
-			"\n " + dimStyle.Render("Press 2, then a to add a subscription, or n to paste a share link")
+		return titleStyle.Render(TruncateVisible("No nodes yet", a.renderWidth()))
 	}
-	l := getNodeLayout(a.width)
-	header := "  " + padRight("NAME", l.nameW)
-	if l.showProto {
-		header += " " + padRight("PROTOCOL", l.protoW)
+	width, count := a.renderWidth(), len(a.store.Nodes)
+	cursorIdx := maxInt(0, minInt(a.nodeIdx, count-1))
+	detailsW := 0
+	if width >= 110 && height >= 6 {
+		detailsW = minInt(44, width/3)
+		width -= detailsW + 3
 	}
-	if l.showAddr {
-		header += " " + padRight("ENDPOINT", l.addrW)
+	l := getNodeLayout(width)
+	var lines []string
+	if height > 1 {
+		header := "   " + padRight("NODE", l.nameW)
+		if l.protoW > 0 {
+			header += " " + padRight("PROTOCOL", l.protoW)
+		}
+		lines = append(lines, dimStyle.Render(header+" "+padLeft("LATENCY", l.latW)))
 	}
-	header += " " + padLeft("LATENCY", l.latW)
-	lines := []string{dimStyle.Render(header)}
-
-	// Reserve one line for scroll context whenever the list continues above or
-	// below the viewport. The cursor calculation uses this exact row budget.
-	visible := maxInt(1, height-2)
-	offset := visibleOffset(a.nodeIdx, len(a.store.Nodes), visible)
-	shown := 0
-	for i := offset; i < len(a.store.Nodes) && shown < visible; i++ {
+	visible := maxInt(1, height-len(lines))
+	showPosition := visible > 1
+	if showPosition {
+		visible--
+	}
+	offset := visibleOffset(cursorIdx, count, visible)
+	end := minInt(count, offset+visible)
+	liveTag, _ := a.liveTarget()
+	for i := offset; i < end; i++ {
 		n := a.store.Nodes[i]
-		name := cleanTag(n.Tag)
-		if len(a.store.Subs) > 1 && n.SubID != "" {
-			name = cleanTag(a.store.SubName(n.SubID) + "/" + n.Tag)
+		cursor := i == cursorIdx
+		marker, markerStyle := " ", dimStyle
+		if liveTag != "" && n.Tag == liveTag {
+			marker, markerStyle = "●", okStyle
+		} else if !a.running && n.ID != "" && a.store.ActiveNodeID == n.ID {
+			marker = "○"
 		}
-		lat, latSt := "—", dimStyle
-		ms, tested := a.latency[n.Tag]
-		_, sweeping := a.testing[n.Tag]
-		if sweeping {
-			// Pending nodes must not fall back to their previous results.
-			ms, tested = a.testResults[n.Tag]
+		row := rowCell(cursorMark(cursor), normalStyle.Bold(true), cursor) +
+			rowCell(marker+" ", markerStyle, cursor) +
+			rowCell(padRight(cleanTag(n.Tag), l.nameW), normalStyle.Bold(cursor), cursor)
+		if l.protoW > 0 {
+			row += rowCell(" "+padRight(textutil.Safe(strings.ToUpper(n.Type())), l.protoW), dimStyle, cursor)
 		}
-		if sweeping && !tested {
-			lat = "…"
-		} else if tested {
-			if ms < 0 {
-				lat, latSt = "✗", errStyle // dead node
-			} else {
-				lat = fmt.Sprintf("%d ms", ms)
-				switch {
-				case ms <= 150:
-					latSt = okStyle
-				case ms <= 300:
-					latSt = warnStyle
-				default:
-					latSt = errStyle
-				}
-			}
-		}
-		active := a.store.ActiveNodeID == n.ID
-		cursor := i == a.nodeIdx
-		// A gray bar is reserved for the live selection. With the core stopped,
-		// the remembered node gets only a quiet hollow marker.
-		if !a.running {
-			active = false
-		}
-		typeText := strings.ToUpper(n.Type())
-		if !active && !cursor {
-			marker := " "
-			if a.store.ActiveNodeID == n.ID {
-				marker = dimStyle.Render("○") // selected for the next start
-			}
-			row := marker + " " + padRight(normalStyle.Render(TruncateVisible(name, l.nameW)), l.nameW)
-			if l.showProto {
-				row += " " + padRight(dimStyle.Render(TruncateVisible(typeText, l.protoW)), l.protoW)
-			}
-			if l.showAddr {
-				row += " " + padRight(dimStyle.Render(TruncateVisible(textutil.Safe(n.Addr()), l.addrW)), l.addrW)
-			}
-			row += " " + latSt.Render(padLeft(lat, l.latW))
-			lines = append(lines, row)
-			shown++
-			continue
-		}
-		// Cursor style wins when both bars coincide; the marker still
-		// distinguishes the live node (●) from the remembered one (○).
-		barStyle, marker, fg := rowBarStyle, " ", lipgloss.Color("39")
-		if cursor {
-			barStyle, fg = cursorBarStyle, lipgloss.Color("220")
-		}
-		if a.store.ActiveNodeID == n.ID {
-			if active {
-				marker = "●"
-			} else {
-				marker = "○"
-			}
-		}
-		nameStyle := lipgloss.NewStyle().Bold(true).Foreground(fg).Background(barStyle.GetBackground())
-		mutedBarStyle := softStyle.Background(barStyle.GetBackground())
-		latStyle := latSt.Background(barStyle.GetBackground())
-		if !tested {
-			latStyle = mutedBarStyle
-		}
-		cell := func(plain string, w int, st lipgloss.Style) string {
-			s := st.Render(TruncateVisible(plain, w))
-			if gap := w + 1 - lipgloss.Width(s); gap > 0 {
-				s += barStyle.Render(strings.Repeat(" ", gap))
-			}
-			return s
-		}
-		row := cell(marker, 1, nameStyle) + cell(name, l.nameW, nameStyle)
-		if l.showProto {
-			row += cell(typeText, l.protoW, mutedBarStyle)
-		}
-		if l.showAddr {
-			row += cell(textutil.Safe(n.Addr()), l.addrW, mutedBarStyle)
-		}
-		row += latStyle.Render(padLeft(lat, l.latW))
-		if gap := a.width - lipgloss.Width(row); gap > 0 {
-			row += barStyle.Render(strings.Repeat(" ", gap))
-		}
+		lat, style := a.nodeLatency(n.Tag)
+		row += rowCell(" "+padLeft(lat, l.latW), style, cursor)
 		lines = append(lines, row)
-		shown++
 	}
-	var scroll []string
-	if offset > 0 {
-		scroll = append(scroll, fmt.Sprintf("↑ %d more", offset))
+	if showPosition {
+		position := fmt.Sprintf("%d nodes", count)
+		if end-offset != count {
+			position = fmt.Sprintf("%d–%d of %d nodes", offset+1, end, count)
+		}
+		lines = append(lines, dimStyle.Render(TruncateVisible(position, width)))
 	}
-	if below := len(a.store.Nodes) - offset - shown; below > 0 {
-		scroll = append(scroll, fmt.Sprintf("↓ %d more", below))
+	for i := range lines {
+		lines[i] = normalStyle.MaxWidth(width).Render(lines[i])
 	}
-	if len(scroll) > 0 {
-		lines = append(lines, "  "+dimStyle.Render(strings.Join(scroll, "  ")))
+	if detailsW == 0 {
+		return strings.Join(lines, "\n")
+	}
+	return renderNodeDetails(lines, a.store.Nodes[cursorIdx], a.store.SubName(a.store.Nodes[cursorIdx].SubID), width, detailsW)
+}
+
+func (a *App) nodeLatency(tag string) (string, lipgloss.Style) {
+	ms, ok := a.latency[tag]
+	if _, sweeping := a.testing[tag]; sweeping {
+		// Pending nodes must not fall back to their previous results.
+		ms, ok = a.testResults[tag]
+		if !ok {
+			return "…", dimStyle
+		}
+	}
+	if ok {
+		if ms < 0 {
+			if a.renderWidth() < 32 {
+				return "Failed", errStyle
+			}
+			return "Test failed", errStyle
+		}
+		if ms > 300 {
+			return fmt.Sprintf("%d ms", ms), warnStyle
+		}
+		return fmt.Sprintf("%d ms", ms), normalStyle
+	}
+	return "—", dimStyle
+}
+
+func renderNodeDetails(table []string, node *model.Node, subscription string, tableW, detailsW int) string {
+	endpoint := textutil.Safe(node.Addr())
+	details := []string{
+		titleStyle.Render("NODE DETAILS"),
+		normalStyle.Bold(true).Render(TruncateVisible(cleanTag(node.Tag), detailsW)),
+		"",
+		dimStyle.Render("Address ") + TruncateVisible(endpoint, detailsW-8),
+		dimStyle.Render("Subscription ") + TruncateVisible(cleanTag(subscription), detailsW-13),
+		dimStyle.Render("Protocol ") + TruncateVisible(textutil.Safe(strings.ToUpper(node.Type())), detailsW-9),
+	}
+	lines := make([]string, maxInt(len(table), len(details)))
+	for i := range lines {
+		left, right := "", ""
+		if i < len(table) {
+			left = table[i]
+		}
+		if i < len(details) {
+			right = details[i]
+		}
+		lines[i] = padRight(left, tableW) + dimStyle.Render(" │ ") + right
 	}
 	return strings.Join(lines, "\n")
 }
 
 func (a *App) renderSubs(height int) string {
 	if len(a.store.Subs) == 0 {
-		return "\n " + titleStyle.Render("No subscriptions") + "\n " + dimStyle.Render("Press a to add one")
+		return titleStyle.Render(TruncateVisible("No subscriptions", a.renderWidth()))
 	}
-	width := a.width
-	if width <= 0 {
-		width = 80
+	width := a.renderWidth()
+	total := len(a.store.Subs)
+	cursorIdx := maxInt(0, minInt(a.subIdx, total-1))
+	counts := make(map[string]int, total)
+	for _, n := range a.store.Nodes {
+		counts[n.SubID]++
 	}
-	nameW := 24
-	barW := 10
-	if width < 80 {
-		nameW = 18
-		barW = 6
-	}
-	if width < 55 {
-		barW = 0
-	}
-	maxEntries := maxInt(1, (height-1)/2) // every entry uses two physical lines
-	offset := visibleOffset(a.subIdx, len(a.store.Subs), maxEntries)
 	var lines []string
-	for i := offset; i < len(a.store.Subs) && len(lines) < maxEntries; i++ {
+	if height >= 3 {
+		lines = append(lines, renderSegments(width, "  ", []headerSegment{
+			{"SUBSCRIPTIONS", titleStyle}, {fmt.Sprintf("%d profiles", total), dimStyle},
+		}))
+	}
+	entryH := 1
+	if height-len(lines) >= 2 {
+		entryH = 2
+	}
+	maxEntries := maxInt(1, (height-len(lines))/entryH)
+	offset := visibleOffset(cursorIdx, total, maxEntries)
+	for i := offset; i < minInt(total, offset+maxEntries); i++ {
 		s := a.store.Subs[i]
-		style, marker := normalStyle, " "
+		cursor, marker := i == cursorIdx, " "
 		if a.store.ActiveSubID == s.ID {
-			marker, style = "*", activeStyle
+			marker = "●"
 		}
-		if i == a.subIdx {
-			style = selectedStyle
+		// Expiry stays on the main row; long quota text cannot push it out.
+		expiry, expiryStyle := subExpiry(s)
+		info := fmt.Sprintf("%d nodes", counts[s.ID])
+		if width < 40 && expiry != "" {
+			info = ""
 		}
-		count := 0
-		for _, n := range a.store.Nodes {
-			if n.SubID == s.ID {
-				count++
+		rightW := lipgloss.Width(info)
+		if expiry != "" {
+			rightW += lipgloss.Width(expiry) + 2
+		}
+		if info != "" {
+			rightW += 2
+		}
+		row := rowCell(cursorMark(cursor)+marker+" ", normalStyle.Bold(true), cursor) +
+			rowCell(padRight(cleanTag(s.Name), maxInt(1, width-3-rightW)), normalStyle.Bold(cursor), cursor)
+		if info != "" {
+			row += rowCell("  "+info, dimStyle, cursor)
+		}
+		if expiry != "" {
+			row += rowCell("  "+expiry, expiryStyle, cursor)
+		}
+		lines = append(lines, normalStyle.MaxWidth(width).Render(row))
+		if entryH == 2 {
+			quota, quotaStyle := subQuota(s, 6)
+			if width < 48 {
+				quota, quotaStyle = subQuota(s, 0)
 			}
+			age := ""
+			if s.LastUpdateUnix > 0 {
+				age = "upd " + humanAgo(time.Unix(s.LastUpdateUnix, 0))
+			}
+			details := []headerSegment{{quota, quotaStyle}, {age, dimStyle}}
+			if s.URL != "" {
+				details = append(details, headerSegment{textutil.RedactURL(s.URL), dimStyle})
+			}
+			lines = append(lines, normalStyle.MaxWidth(width).Render("   "+renderSegments(maxInt(1, width-3), "  ·  ", details)))
 		}
-		name := style.Render(TruncateVisible(textutil.Safe(s.Name), nameW))
-		row := marker + " " + padRight(name, nameW) + "  " + dimStyle.Render(fmt.Sprintf("%d nodes", count))
-		if meta := subMetaViewBar(s, barW); meta != "" {
-			row += "  " + meta
-		}
-		row += "\n   " + dimStyle.Render(TruncateVisible(textutil.RedactURL(s.URL), maxInt(1, width-5)))
-		lines = append(lines, lipgloss.NewStyle().MaxWidth(width).Render(row))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -439,37 +504,52 @@ func trafficUsageBar(used, total int64, width int) string {
 
 func subMetaViewBar(s *store.Subscription, barWidth int) string {
 	var parts []string
-	if s.TrafficTotal > 0 {
-		used := s.UploadTotal + s.DownloadTotal
-		pct := float64(used) / float64(s.TrafficTotal)
-		style := dimStyle
-		if pct >= 1 {
-			style = errStyle
-		} else if pct >= 0.8 {
-			style = warnStyle
-		}
-		parts = append(parts, style.Render(fmt.Sprintf("%s / %s", humanBytes(used), humanBytes(s.TrafficTotal))))
-		if barWidth > 0 {
-			parts = append(parts, style.Render("["+trafficUsageBar(used, s.TrafficTotal, barWidth)+"]"))
-		}
+	if quota, style := subQuota(s, barWidth); quota != "" {
+		parts = append(parts, style.Render(quota))
 	}
-	if s.ExpireUnix > 0 {
-		left := time.Until(time.Unix(s.ExpireUnix, 0))
-		style := dimStyle
-		label := time.Unix(s.ExpireUnix, 0).Format("Jan 2")
-		switch {
-		case left < 0:
-			style, label = errStyle, "expired"
-		case left < 72*time.Hour:
-			style = warnStyle
-			label = fmt.Sprintf("%dd left", int(left.Hours()/24)+1)
-		}
-		parts = append(parts, style.Render(label))
+	if expiry, style := subExpiry(s); expiry != "" {
+		parts = append(parts, style.Render(expiry))
 	}
 	if s.LastUpdateUnix > 0 {
 		parts = append(parts, dimStyle.Render("upd "+humanAgo(time.Unix(s.LastUpdateUnix, 0))))
 	}
 	return strings.Join(parts, " ")
+}
+
+func subQuota(s *store.Subscription, barWidth int) (string, lipgloss.Style) {
+	if s.TrafficTotal <= 0 {
+		return "", dimStyle
+	}
+	used := s.UploadTotal + s.DownloadTotal
+	style := dimStyle
+	if used >= s.TrafficTotal {
+		style = errStyle
+	} else if float64(used)/float64(s.TrafficTotal) >= 0.8 {
+		style = warnStyle
+	}
+	label := fmt.Sprintf("%s / %s", humanBytes(used), humanBytes(s.TrafficTotal))
+	if barWidth > 0 {
+		label += " [" + trafficUsageBar(used, s.TrafficTotal, barWidth) + "]"
+	}
+	return label, style
+}
+
+func subExpiry(s *store.Subscription) (string, lipgloss.Style) {
+	if s.ExpireUnix <= 0 {
+		return "", dimStyle
+	}
+	expiry := time.Unix(s.ExpireUnix, 0)
+	left := time.Until(expiry)
+	switch {
+	case left <= 0:
+		return "expired", errStyle
+	case left < time.Hour:
+		return "<1h left", warnStyle
+	case left < 72*time.Hour:
+		return fmt.Sprintf("%dh left", int(left/time.Hour)), warnStyle
+	default:
+		return expiry.Format("Jan 2"), dimStyle
+	}
 }
 
 // humanAgo renders a coarse "2h"-style age for the subs tab.
@@ -487,56 +567,65 @@ func humanAgo(t time.Time) string {
 	}
 }
 
+var logLevel = regexp.MustCompile(`^\s*(?:(?:[+-]\d{4} )?\d{4}-\d{2}-\d{2} [\d:.]+ |[+-]\d{4} \d{4} )?(FATAL|ERROR|WARN|INFO|DEBUG|TRACE|\[ratbox\])(?:\s|$)`)
+
 func colorLogLine(line string) string {
 	line = textutil.Safe(line)
-	type levelToken struct {
-		text  string
-		style lipgloss.Style
-	}
-	tokens := []levelToken{{"FATAL", errStyle}, {"ERROR", errStyle}, {"WARN", warnStyle},
-		{"INFO", titleStyle}, {"DEBUG", dimStyle}, {"[ratbox]", titleStyle}}
-	idx, token := -1, levelToken{}
-	for _, candidate := range tokens {
-		if i := strings.Index(line, candidate.text); i >= 0 && (idx < 0 || i < idx) {
-			idx, token = i, candidate
-		}
-	}
-	if idx < 0 {
+	match := logLevel.FindStringSubmatchIndex(line)
+	if match == nil {
 		return normalStyle.Render(line)
 	}
-	prefix := dimStyle.Render(line[:idx])
-	level := token.style.Render(token.text)
-	remainder := normalStyle.Render(line[idx+len(token.text):])
-	return prefix + level + remainder
+	start, end := match[2], match[3]
+	level := line[start:end]
+	style := dimStyle
+	switch level {
+	case "FATAL", "ERROR":
+		style = errStyle
+	case "WARN":
+		style = warnStyle
+	}
+	return dimStyle.Render(line[:start]) + style.Bold(true).Render(level) + normalStyle.Render(line[end:])
+}
+
+func logRows(height int) int {
+	return maxInt(1, height-1)
+}
+
+func (a *App) logStart(maxOff int) int {
+	if !a.logPaused {
+		return maxOff
+	}
+	return maxInt(0, minInt(a.logOffset, maxOff))
 }
 
 func (a *App) renderLogs(height int) string {
-	width := a.width
-	if width <= 0 {
-		width = 80
-	}
+	width := a.renderWidth()
 	lines := a.mgr.Logs()
-	if len(lines) == 0 {
-		return "\n " + titleStyle.Render("Logs") + "\n " + dimStyle.Render("No messages yet")
-	}
-	logHeight := maxInt(1, height-1)
+	logHeight := logRows(height)
 	maxOff := maxInt(0, len(lines)-logHeight)
-	off := maxInt(0, minInt(a.logOffset, maxOff))
+	off := a.logStart(maxOff)
 	end := minInt(len(lines), off+logHeight)
-	state, stateStyle := "following", dimStyle
-	if off < maxOff {
-		state, stateStyle = "paused", warnStyle
+	state, stateStyle := "Following", dimStyle
+	if a.logPaused {
+		state, stateStyle = "Paused", warnStyle
 	}
-	header := renderSegments(width-1, "  ", []headerSegment{
+	header := renderSegments(width, "  ·  ", []headerSegment{
 		{"LOGS", titleStyle}, {state, stateStyle}, {fmt.Sprintf("%d lines", len(lines)), dimStyle},
 	})
 	var b strings.Builder
-	b.WriteByte(' ')
 	b.WriteString(header)
+	if height <= 1 {
+		if end > off {
+			return colorLogLine(TruncateVisible(textutil.Safe(lines[end-1]), width))
+		}
+		return b.String()
+	}
+	if len(lines) == 0 {
+		return b.String() + "\n" + dimStyle.Render(TruncateVisible("No messages yet", width))
+	}
 	for _, line := range lines[off:end] {
-		b.WriteString("\n ")
-		colored := colorLogLine(line)
-		b.WriteString(lipgloss.NewStyle().MaxWidth(maxInt(1, width-1)).Render(colored))
+		b.WriteByte('\n')
+		b.WriteString(colorLogLine(TruncateVisible(textutil.Safe(line), width)))
 	}
 	return b.String()
 }
