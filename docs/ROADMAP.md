@@ -5,6 +5,14 @@ here in the same commit.
 
 ## Unreleased
 
+### Terminal palette
+
+- [x] Use the terminal's ANSI colors for headings, metadata, status, latency,
+      logs and input borders. The active tab and cursor row reverse the cyan
+      accent against the terminal's own background.
+- [x] Check light and dark rendering with ANSI, ANSI256, TrueColor and plain
+      output. Verify the built client in a pseudoterminal with synthetic nodes.
+
 ### Audit follow-up
 
 - [x] Apply port, core binary and profile changes on the next launch. Cancel

@@ -256,7 +256,7 @@ func (a *App) renderSettings(height int) string {
 		}
 		labelW := minInt(21, maxInt(1, width/2))
 		valueW := width - labelW - 3
-		row := rowCell(cursorMark(cursor)+" "+padRight(name, labelW), normalStyle.Bold(cursor), cursor)
+		row := rowCell(cursorMark(cursor)+" "+padRight(name, labelW), normalStyle, cursor)
 		if valueW > 0 {
 			row += rowCell(" "+padRight(value, valueW), valueStyle, cursor)
 		}
@@ -345,9 +345,9 @@ func (a *App) renderNodes(height int) string {
 		} else if !a.running && n.ID != "" && a.store.ActiveNodeID == n.ID {
 			marker = "○"
 		}
-		row := rowCell(cursorMark(cursor), normalStyle.Bold(true), cursor) +
+		row := rowCell(cursorMark(cursor), normalStyle, cursor) +
 			rowCell(marker+" ", markerStyle, cursor) +
-			rowCell(padRight(cleanTag(n.Tag), l.nameW), normalStyle.Bold(cursor), cursor)
+			rowCell(padRight(cleanTag(n.Tag), l.nameW), normalStyle, cursor)
 		if l.protoW > 0 {
 			row += rowCell(" "+padRight(textutil.Safe(strings.ToUpper(n.Type())), l.protoW), dimStyle, cursor)
 		}
@@ -464,8 +464,8 @@ func (a *App) renderSubs(height int) string {
 		if info != "" {
 			rightW += 2
 		}
-		row := rowCell(cursorMark(cursor)+marker+" ", normalStyle.Bold(true), cursor) +
-			rowCell(padRight(cleanTag(s.Name), maxInt(1, width-3-rightW)), normalStyle.Bold(cursor), cursor)
+		row := rowCell(cursorMark(cursor)+marker+" ", normalStyle, cursor) +
+			rowCell(padRight(cleanTag(s.Name), maxInt(1, width-3-rightW)), normalStyle, cursor)
 		if info != "" {
 			row += rowCell("  "+info, dimStyle, cursor)
 		}

@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	"github.com/v0dol4zik/ratbox/internal/core/clash"
 	"github.com/v0dol4zik/ratbox/internal/core/process"
@@ -571,6 +572,55 @@ func TestViewFitsResponsiveWidths(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestTerminalPalette(t *testing.T) {
+	// Exercise actual escape sequences even when go test runs without a TTY.
+	oldProfile, oldDark := lipgloss.ColorProfile(), lipgloss.HasDarkBackground()
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(oldProfile)
+		lipgloss.SetHasDarkBackground(oldDark)
+	})
+	a := testApp(testNodes(), "a")
+	a.width, a.height, a.running = 120, 24, true
+	a.latency["Alpha"] = 320
+	a.latency["Beta"] = -1
+	a.store.Subs = []*store.Subscription{{ID: "fixture", Name: "Example"}}
+	a.mgr.LogDiagnostic("fixture")
+	for _, profile := range []termenv.Profile{termenv.ANSI, termenv.ANSI256, termenv.TrueColor, termenv.Ascii} {
+		lipgloss.SetColorProfile(profile)
+		for _, dark := range []bool{false, true} {
+			lipgloss.SetHasDarkBackground(dark)
+			var screen strings.Builder
+			for _, view := range []int{ViewNodes, ViewSubs, ViewLogs, ViewSettings} {
+				a.view = view
+				screen.WriteString(a.View())
+			}
+			screen.WriteString(a.renderInputDialog())
+			screen.WriteString(a.renderHelp(24))
+			a.nodeIdx = 1
+			screen.WriteString(a.renderNodes(8)) // expose the slow result off the cursor
+			a.nodeIdx = 0
+			out := screen.String()
+			if profile == termenv.Ascii {
+				if strings.Contains(out, "\x1b[") {
+					t.Fatal("plain output contains terminal styling")
+				}
+				continue
+			}
+			if strings.Contains(out, "38;") || strings.Contains(out, "48;") {
+				t.Fatalf("%s, dark=%t: extended color bypasses terminal theme", profile.Name(), dark)
+			}
+			for _, code := range []string{"31m", "32m", "33m", "36m", "90m"} {
+				if !strings.Contains(out, code) {
+					t.Errorf("%s, dark=%t: missing ANSI code %s", profile.Name(), dark, code)
+				}
+			}
+			if !strings.Contains(out, "\x1b[7;36m") || rowCell("failed", errStyle, true) != focusStyle.Render("failed") {
+				t.Fatal("focus must use one inverted terminal accent across all cells")
+			}
 		}
 	}
 }

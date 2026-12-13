@@ -8,24 +8,35 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// Use the terminal's configurable ANSI palette and leave its default
+// foreground and background untouched for ordinary text.
+const (
+	ansiRed    = lipgloss.Color("1")
+	ansiGreen  = lipgloss.Color("2")
+	ansiYellow = lipgloss.Color("3")
+	ansiCyan   = lipgloss.Color("6")
+	ansiGray   = lipgloss.Color("8")
+)
+
 var (
-	accentColor    = lipgloss.AdaptiveColor{Light: "24", Dark: "110"}
-	cursorColor    = lipgloss.AdaptiveColor{Light: "153", Dark: "24"}
 	normalStyle    = lipgloss.NewStyle()
-	titleStyle     = normalStyle.Bold(true).Foreground(accentColor)
-	dimStyle       = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "240", Dark: "249"})
-	errStyle       = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "124", Dark: "210"})
-	okStyle        = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "22", Dark: "114"})
-	warnStyle      = normalStyle.Foreground(lipgloss.AdaptiveColor{Light: "94", Dark: "222"})
+	titleStyle     = normalStyle.Bold(true).Foreground(ansiCyan)
+	dimStyle       = normalStyle.Foreground(ansiGray)
+	errStyle       = normalStyle.Foreground(ansiRed)
+	okStyle        = normalStyle.Foreground(ansiGreen)
+	warnStyle      = normalStyle.Foreground(ansiYellow)
 	helpStyle      = dimStyle
 	headerStyle    = normalStyle
-	tabActiveStyle = normalStyle.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "17", Dark: "231"}).Background(cursorColor)
-	panelStyle     = normalStyle.Border(lipgloss.RoundedBorder()).BorderForeground(accentColor).Padding(0, 1)
+	focusStyle     = normalStyle.Foreground(ansiCyan).Reverse(true)
+	tabActiveStyle = focusStyle.Bold(true)
+	panelStyle     = normalStyle.Border(lipgloss.RoundedBorder()).BorderForeground(ansiCyan).Padding(0, 1)
 )
 
 func rowCell(s string, style lipgloss.Style, cursor bool) string {
 	if cursor {
-		style = style.Background(cursorColor)
+		// Reverse the same accent across all cells, including status labels.
+		// The terminal's default background becomes the text color.
+		style = focusStyle
 	}
 	return style.Render(s)
 }
