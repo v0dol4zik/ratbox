@@ -201,11 +201,14 @@ func TestTemporaryCoreProbesStreamProgress(t *testing.T) {
 	sweep := a.beginTestSweep([]string{"Alpha", "Beta"})
 	defer a.cancelTestSweep()
 	a.tempActive = true
-	ctx := a.testContext
+	ctx, sem := a.testContext, a.dSem
+	if cap(sem) != 10 {
+		t.Fatalf("probe limit = %d, want 10", cap(sem))
+	}
 	results := make(chan delayMsg, 2)
 	go func() {
 		defer close(results)
-		probeTempCore(ctx, clash.New(server.URL, ""), []string{"Alpha", "Beta"}, sweep, 0, results)
+		probeTempCore(ctx, clash.New(server.URL, ""), []string{"Alpha", "Beta"}, sweep, 0, results, sem)
 	}()
 	first, ok := nextDelayResult(results)().(delayMsg)
 	if !ok || first.tag != "Alpha" || first.err != nil {

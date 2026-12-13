@@ -4,9 +4,28 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestProbeDelay(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		q := r.URL.Query()
+		if r.URL.Path != "/proxies/Alpha/delay" || q.Get("timeout") != "3000" ||
+			q.Get("url") != "https://www.gstatic.com/generate_204" {
+			t.Errorf("unexpected probe: %s", r.URL)
+		}
+		_, _ = w.Write([]byte(`{"delay":42}`))
+	}))
+	defer srv.Close()
+	ms, err := New(srv.URL, "").ProbeDelay(t.Context(), "Alpha")
+	if err != nil || ms != 42 || calls.Load() != 1 {
+		t.Fatalf("got %d ms, %d requests, error %v", ms, calls.Load(), err)
+	}
+}
 
 func TestConnections(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

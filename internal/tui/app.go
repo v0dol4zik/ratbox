@@ -54,7 +54,7 @@ type App struct {
 	selectSeq  atomic.Uint64
 	latency    map[string]int
 	// sweep bookkeeping for the latency summary status
-	dSem         chan struct{} // caps concurrent delay tests at 5
+	dSem         chan struct{} // shared by manual probes and fastest-node bootstrap
 	testTotal    int
 	testDone     int
 	testOk       int
@@ -100,7 +100,7 @@ func New(st *store.Store, mgr *process.Manager) *App {
 		store:       st,
 		mgr:         mgr,
 		latency:     make(map[string]int),
-		dSem:        make(chan struct{}, 5),
+		dSem:        make(chan struct{}, clash.MaxConcurrentProbes),
 		tempTestSem: make(chan struct{}, 1),
 		fetchOps:    make(map[string]uint64),
 	}
@@ -591,6 +591,7 @@ type bestNodeMsg struct {
 // sequence, never from inside this probe worker.
 func (a *App) pickBestNodeCmd() tea.Cmd {
 	c, epoch := a.client, a.trafficEpoch
+	sem := a.dSem
 	selection := a.selectSeq.Load()
 	tags := a.tunnelNodeTags()
 	return func() tea.Msg {
@@ -602,17 +603,14 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 			ms  int
 		}
 		results := make(chan result, len(tags))
-		semi := make(chan struct{}, 5)
 		var wg sync.WaitGroup
 		for _, tag := range tags {
 			wg.Add(1)
-			semi <- struct{}{}
+			sem <- struct{}{}
 			go func(tag string) {
 				defer wg.Done()
-				defer func() { <-semi }()
-				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				ms, err := c.DelayContext(ctx, tag, 3*time.Second, clash.DefaultTestURL)
-				cancel()
+				defer func() { <-sem }()
+				ms, err := c.ProbeDelay(context.Background(), tag)
 				if err == nil {
 					results <- result{tag, ms}
 				}
@@ -640,6 +638,7 @@ func (a *App) tempTestCmd(tags []string, sweep uint64) tea.Cmd {
 	nodes := deepCopyNodes(a.store.Nodes) // snapshots taken in Update
 	epoch := a.trafficEpoch
 	ctx, gate := a.testContext, a.tempTestSem
+	sem := a.dSem
 	binary := a.store.CoreBinary
 	dataDir, _, err := store.DefaultDirs()
 	if err != nil {
@@ -672,7 +671,7 @@ func (a *App) tempTestCmd(tags []string, sweep uint64) tea.Cmd {
 		if !waitForClashContext(ctx, cc, 5*time.Second) {
 			return tempCoreMsg{err: errors.New("temporary core: clash api not responding"), sweep: sweep}
 		}
-		probeTempCore(ctx, cc, tags, sweep, epoch, results)
+		probeTempCore(ctx, cc, tags, sweep, epoch, results, sem)
 		return nil
 	}, nextDelayResult(results))
 }
@@ -688,8 +687,7 @@ func nextDelayResult(results <-chan delayMsg) tea.Cmd {
 	}
 }
 
-func probeTempCore(ctx context.Context, cc *clash.Client, tags []string, sweep, epoch uint64, results chan<- delayMsg) {
-	sem := make(chan struct{}, 5)
+func probeTempCore(ctx context.Context, cc *clash.Client, tags []string, sweep, epoch uint64, results chan<- delayMsg, sem chan struct{}) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for _, tag := range tags {
@@ -702,9 +700,7 @@ func probeTempCore(ctx context.Context, cc *clash.Client, tags []string, sweep, 
 		go func(tag string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			probeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-			defer cancel()
-			ms, err := cc.DelayContext(probeCtx, tag, 5*time.Second, clash.DefaultTestURL)
+			ms, err := cc.ProbeDelay(ctx, tag)
 			results <- delayMsg{tag: tag, ms: ms, err: err, sweep: sweep, epoch: epoch}
 		}(tag)
 	}
@@ -840,19 +836,13 @@ func delayCmd(app *App, tag string, sweep uint64) tea.Cmd {
 		if c == nil {
 			return delayMsg{tag: tag, err: errCoreNotRunning, sweep: sweep, epoch: epoch}
 		}
-		// at most 5 probes in flight: a full-strength volley trips over
-		// wifi aps and ISP rate-limits and paints every node dead
-		if sem != nil {
-			select {
-			case <-parent.Done():
-				return nil
-			case sem <- struct{}{}:
-			}
-			defer func() { <-sem }()
+		select {
+		case <-parent.Done():
+			return nil
+		case sem <- struct{}{}:
 		}
-		ctx, cancel := context.WithTimeout(parent, 6*time.Second)
-		defer cancel()
-		ms, err := c.DelayContext(ctx, tag, 5*time.Second, clash.DefaultTestURL)
+		defer func() { <-sem }()
+		ms, err := c.ProbeDelay(parent, tag)
 		return delayMsg{tag: tag, ms: ms, err: err, sweep: sweep, epoch: epoch}
 	}
 }

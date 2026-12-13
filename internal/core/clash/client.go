@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-const DefaultTestURL = "http://www.gstatic.com/generate_204"
+const (
+	DefaultTestURL      = "https://www.gstatic.com/generate_204"
+	MaxConcurrentProbes = 10
+	probeTimeout        = 3 * time.Second
+)
 
 type Client struct {
 	baseURL string
@@ -103,6 +107,13 @@ func (c *Client) SelectContext(ctx context.Context, group, node string) error {
 
 type delayResult struct {
 	Delay int `json:"delay"`
+}
+
+// ProbeDelay requests one URL test after the caller has acquired a probe slot.
+func (c *Client) ProbeDelay(parent context.Context, node string) (int, error) {
+	ctx, cancel := context.WithTimeout(parent, probeTimeout)
+	defer cancel()
+	return c.DelayContext(ctx, node, probeTimeout, DefaultTestURL)
 }
 
 // Delay performs an urltest through the named proxy and returns the delay in ms.

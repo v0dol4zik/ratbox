@@ -345,7 +345,7 @@ func testNodes(ctx context.Context, s *store.Store, dir, id string, all bool, o 
 	if err != nil {
 		return err
 	}
-	rows := measureNodes(ctx, nodes, api.DelayContext)
+	rows := measureNodes(ctx, nodes, api.ProbeDelay)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -362,24 +362,29 @@ func testNodes(ctx context.Context, s *store.Store, dir, id string, all bool, o 
 	return nil
 }
 
-func measureNodes(ctx context.Context, nodes []*model.Node, delay func(context.Context, string, time.Duration, string) (int, error)) []testRow {
+func measureNodes(ctx context.Context, nodes []*model.Node, delay func(context.Context, string) (int, error)) []testRow {
 	rows := make([]testRow, len(nodes))
-	workers := min(5, len(nodes))
+	sem := make(chan struct{}, clash.MaxConcurrentProbes)
 	var wg sync.WaitGroup
-	for w := range workers {
+	for i, n := range nodes {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return rows
+		case sem <- struct{}{}:
+		}
 		wg.Go(func() {
-			for i := w; i < len(nodes) && ctx.Err() == nil; i += workers {
-				n := nodes[i]
-				probe, cancel := context.WithTimeout(ctx, 6*time.Second)
-				ms, err := delay(probe, n.Tag, 5*time.Second, clash.DefaultTestURL)
-				cancel()
-				row := testRow{nodeView: showNode(n)}
-				if err == nil && ms >= 0 {
-					row.OK = true
-					row.DelayMS = &ms
-				}
-				rows[i] = row
+			defer func() { <-sem }()
+			ms, err := delay(ctx, n.Tag)
+			row := testRow{nodeView: showNode(n)}
+			if err == nil && ms >= 0 {
+				row.OK = true
+				row.DelayMS = &ms
 			}
+			rows[i] = row
 		})
 	}
 	wg.Wait()

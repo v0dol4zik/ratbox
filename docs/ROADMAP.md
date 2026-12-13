@@ -5,6 +5,16 @@ here in the same commit.
 
 ## Unreleased
 
+### Faster latency checks
+
+- [x] TUI and CLI request one HTTPS delay test per node with a three-second
+        timeout. Manual TUI checks and fastest-node bootstrap share ten slots.
+        CLI checks fill free slots as probes finish and preserve list order.
+- [x] Regression tests cover the HTTPS target, timeout, request count,
+        concurrency and streamed TUI progress. With 50 simulated nodes and
+        a fixed 100 ms local API delay, a TUI sweep took 1.03 s at five
+        concurrent probes and 0.52 s at ten. Live nodes were not tested.
+
 ### Live latency results
 
 - [x] show each probe result as it arrives, alongside footer progress. Nodes

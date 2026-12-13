@@ -198,12 +198,24 @@ func TestMeasureNodesKeepsOrderAndBoundsConcurrency(t *testing.T) {
 	}
 	var mu sync.Mutex
 	active, peak := 0, 0
-	rows := measureNodes(t.Context(), nodes, func(_ context.Context, tag string, _ time.Duration, _ string) (int, error) {
+	calls := make(map[string]int)
+	full := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	rows := measureNodes(ctx, nodes, func(ctx context.Context, tag string) (int, error) {
 		mu.Lock()
+		calls[tag]++
 		active++
+		if active == 10 && peak < 10 {
+			close(full)
+		}
 		peak = max(active, peak)
 		mu.Unlock()
-		time.Sleep(time.Millisecond)
+		select {
+		case <-full:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
 		mu.Lock()
 		active--
 		mu.Unlock()
@@ -212,10 +224,13 @@ func TestMeasureNodesKeepsOrderAndBoundsConcurrency(t *testing.T) {
 		}
 		return 0, nil
 	})
-	if peak > 5 {
-		t.Fatalf("started %d simultaneous probes", peak)
+	if peak != 10 {
+		t.Fatalf("peak simultaneous probes = %d, want 10", peak)
 	}
 	for i, row := range rows {
+		if calls[nodes[i].Tag] != 1 {
+			t.Fatalf("expected one probe per node, got %v", calls)
+		}
 		if row.ID != nodes[i].ID || row.OK != (i != 2) || (row.DelayMS != nil) != row.OK {
 			t.Fatalf("row %d: %+v", i, row)
 		}
