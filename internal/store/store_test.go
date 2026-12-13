@@ -245,3 +245,57 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+func TestRepairPersistsBeforeReadOnlySnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	if err := os.WriteFile(path, []byte(`{"nodes":[{"tag":"auto"}],"active_sub_id":"missing"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := ReadSnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Nodes[0].ID == "" || again.Nodes[0].ID != st.Nodes[0].ID || again.Nodes[0].Tag == "auto" || again.ActiveSubID != "" {
+		t.Fatal("repairs were not durable")
+	}
+}
+
+func TestDuplicateRefreshReservesExactMatch(t *testing.T) {
+	var s Store
+	node := func(tag string) *model.Node { return &model.Node{Tag: tag, Outbound: []byte(`{"type":"direct"}`)} }
+	sub := s.AddSubscription("first", "https://example.test/a", []*model.Node{node("A"), node("B")})
+	s.AddManualNode(node("manual"))
+	selected := s.Nodes[0].ID
+	s.ActiveNodeID = selected
+	ReplaceSubNodes(&s, sub, []*model.Node{node("C"), node("A")})
+	if s.Nodes[1].ID != selected || s.ActiveNodeID != selected || s.Nodes[2].Tag != "manual" {
+		t.Fatal("renamed duplicate displaced an exact match or changed group order")
+	}
+}
+
+func TestPendingDeviceSurvivesFailedImport(t *testing.T) {
+	const raw = "https://example.test/feed"
+	path := filepath.Join(t.TempDir(), "store.json")
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.BindDeviceID(raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == "" || s.PendingDeviceID(raw) != id || s.PendingDeviceID(raw+"2") != "" {
+		t.Fatal("pending registration was lost or shared")
+	}
+	if s.AddSubscription("fixture", raw, nil).DeviceID != id || s.PendingDeviceID(raw) != "" {
+		t.Fatal("pending registration was not transferred")
+	}
+}

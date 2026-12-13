@@ -3,6 +3,7 @@ package model
 
 import (
 	"encoding/json"
+	"net"
 	"strconv"
 )
 
@@ -58,5 +59,5 @@ func (n *Node) Addr() string {
 	if err := json.Unmarshal(n.Outbound, &o); err != nil {
 		return "?"
 	}
-	return o.Server + ":" + strconv.Itoa(o.ServerPort)
+	return net.JoinHostPort(o.Server, strconv.Itoa(o.ServerPort))
 }

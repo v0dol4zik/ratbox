@@ -3,11 +3,14 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/v0dol4zik/ratbox/internal/model"
@@ -54,9 +57,12 @@ type Store struct {
 	// Subscription.DeviceID; this value is only a migration fallback.
 	DeviceID string `json:"device_id,omitempty"`
 
-	Subs         []*Subscription `json:"subs"`
-	Nodes        []*model.Node   `json:"nodes"`
-	ActiveNodeID string          `json:"active_node_id"`
+	// A service may bind an ID before it sends a usable response. Key pending
+	// registrations by a digest so an incomplete import need not store the URL.
+	PendingIDs   map[string]string `json:"pending_device_ids,omitempty"`
+	Subs         []*Subscription   `json:"subs"`
+	Nodes        []*model.Node     `json:"nodes"`
+	ActiveNodeID string            `json:"active_node_id"`
 	// ActiveSubID pins the tunnel to one subscription's nodes ("profile");
 	// empty = all nodes from every subscription
 	ActiveSubID string `json:"active_sub_id"`
@@ -138,8 +144,21 @@ func load(path string, writable bool) (*Store, error) {
 		}
 	}
 	if writable {
-		s.repairNodeIDs()
-		s.repairNodeTags()
+		dirty := s.repairNodeIDs()
+		dirty = s.repairNodeTags() || dirty
+		if s.ActiveSubID != "" && s.Sub(s.ActiveSubID) == nil {
+			s.ActiveSubID = ""
+			dirty = true
+		}
+		if n := s.Node(s.ActiveNodeID); s.ActiveNodeID != "" && (n == nil || !s.InProfile(n)) {
+			s.ActiveNodeID = ""
+			dirty = true
+		}
+		if dirty {
+			if err := s.Save(); err != nil {
+				return nil, fmt.Errorf("save store repairs: %w", err)
+			}
+		}
 	}
 	return s, nil
 }
@@ -155,11 +174,22 @@ func (s *Store) Save() error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if s.path == "" {
+		return fmt.Errorf("store path is empty")
+	}
+	f, err := os.CreateTemp(filepath.Dir(s.path), ".store-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return os.Rename(f.Name(), s.path)
 }
 
 func NewID() string {
@@ -168,22 +198,87 @@ func NewID() string {
 	return hex.EncodeToString(b)
 }
 
-// EnsureDeviceID returns the persistent device identifier, generating and
-// saving one on first use.
-func (s *Store) EnsureDeviceID() (string, error) {
-	if s.DeviceID != "" {
-		return s.DeviceID, nil
+func deviceKey(raw string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(raw))) }
+
+func (s *Store) PendingDeviceID(raw string) string { return s.PendingIDs[deviceKey(raw)] }
+
+// BindDeviceID persists a registration before any request can claim a slot.
+func (s *Store) BindDeviceID(raw, id string) (string, error) {
+	undo := s.Checkpoint()
+	device := s.PendingDeviceID(raw)
+	if id != "" {
+		sub := s.Sub(id)
+		if sub == nil || sub.URL != raw {
+			return "", fmt.Errorf("subscription changed")
+		}
+		if sub.DeviceID != "" {
+			return sub.DeviceID, nil
+		}
+		device = s.DeviceID
+		if device == "" {
+			device = NewID()
+		}
+		sub.DeviceID = device
+	} else if device == "" {
+		device = NewID()
+		if s.PendingIDs == nil {
+			s.PendingIDs = make(map[string]string)
+		}
+		s.PendingIDs[deviceKey(raw)] = device
 	}
-	s.DeviceID = NewID()
 	if err := s.Save(); err != nil {
+		undo()
 		return "", err
 	}
-	return s.DeviceID, nil
+	return device, nil
+}
+
+// Checkpoint captures collection edits on the event loop. Published nodes
+// are immutable. Replacement creates new nodes and never edits old ones.
+func (s *Store) Checkpoint() func() {
+	nodes := slices.Clone(s.Nodes)
+	subs := slices.Clone(s.Subs)
+	for i, sub := range subs {
+		c := *sub
+		subs[i] = &c
+	}
+	active, pinned := s.ActiveNodeID, s.ActiveSubID
+	pending := maps.Clone(s.PendingIDs)
+	return func() {
+		s.Nodes, s.Subs, s.ActiveNodeID, s.ActiveSubID, s.PendingIDs = nodes, subs, active, pinned, pending
+	}
+}
+
+func (s *Store) SubByURL(raw string) *Subscription {
+	for _, sub := range s.Subs {
+		if sub.URL == raw {
+			return sub
+		}
+	}
+	return nil
+}
+
+func (s *Store) InProfile(n *model.Node) bool {
+	return n.SubID == "" || n.SubID == s.ActiveSubID || s.ActiveSubID == "" || s.Sub(s.ActiveSubID) == nil
+}
+
+func (s *Store) ProfileNodes() []*model.Node {
+	if s.ActiveSubID == "" || s.Sub(s.ActiveSubID) == nil {
+		return slices.Clone(s.Nodes)
+	}
+	var nodes []*model.Node
+	for _, n := range s.Nodes {
+		if n.SubID == "" || n.SubID == s.ActiveSubID {
+			nodes = append(nodes, n)
+		}
+	}
+	return nodes
 }
 
 // AddSubscription adds a new subscription and its nodes.
 func (s *Store) AddSubscription(name, subURL string, nodes []*model.Node) *Subscription {
-	sub := &Subscription{ID: NewID(), Name: textutil.Safe(name), URL: subURL}
+	sub := &Subscription{ID: NewID(), Name: textutil.Safe(name), URL: subURL, DeviceID: s.PendingDeviceID(subURL)}
+	delete(s.PendingIDs, deviceKey(subURL))
 	if sub.Name == "" {
 		sub.Name = "sub-" + sub.ID[:6]
 	}
@@ -192,57 +287,60 @@ func (s *Store) AddSubscription(name, subURL string, nodes []*model.Node) *Subsc
 	return sub
 }
 
-// ReplaceSubNodes removes all nodes of the subscription and appends new ones,
-// assigning tags that are unique across both remaining and incoming nodes.
+// ReplaceSubNodes reserves all exact matches before assigning IDs to renamed
+// nodes. Each outbound is canonicalized once, including duplicate groups.
 func ReplaceSubNodes(s *Store, sub *Subscription, nodes []*model.Node) {
-	old := s.NodesOfSub(sub.ID)
-	matched := make([]bool, len(old))
-	for _, n := range nodes {
-		// Prefer an exact name+identity match, then allow a provider rename.
-		// Tracking matched entries also keeps duplicate outbounds distinct.
-		idx := findMatchingNode(old, matched, n, true)
-		if idx < 0 {
-			idx = findMatchingNode(old, matched, n, false)
-		}
-		if idx >= 0 {
-			n.ID = old[idx].ID
-			matched[idx] = true
-		} else {
-			n.ID = NewID()
-		}
-	}
-
+	type key struct{ identity, tag string }
+	exact := make(map[key][]string)
+	remaining := make(map[string][]string)
 	seen := reservedNodeTags()
-	kept := s.Nodes[:0]
+	insert := len(s.Nodes)
+	kept := make([]*model.Node, 0, len(s.Nodes)+len(nodes))
 	for _, n := range s.Nodes {
 		if n.SubID != sub.ID {
 			kept = append(kept, n)
 			seen[n.Tag] = true
+			continue
+		}
+		insert = min(insert, len(kept))
+		k := key{n.Identity(), n.Tag}
+		exact[k] = append(exact[k], n.ID)
+		remaining[k.identity] = append(remaining[k.identity], n.ID)
+	}
+	used := make(map[string]bool)
+	ids := make([]string, len(nodes))
+	for i, n := range nodes {
+		n.SubID, n.ID = sub.ID, ""
+		n.Tag = uniqueNodeTag(n.Tag, seen)
+		seen[n.Tag] = true
+		ids[i] = n.Identity()
+		k := key{ids[i], n.Tag}
+		if q := exact[k]; len(q) > 0 {
+			n.ID = q[0]
+			used[n.ID] = true
+			exact[k] = q[1:]
 		}
 	}
-	s.Nodes = kept
-	for _, n := range nodes {
-		n.Tag = uniqueNodeTag(n.Tag, seen)
-		n.SubID = sub.ID
-		s.Nodes = append(s.Nodes, n)
+	for i, n := range nodes {
+		if n.ID != "" {
+			continue
+		}
+		q := remaining[ids[i]]
+		for len(q) > 0 && used[q[0]] {
+			q = q[1:]
+		}
+		if len(q) == 0 {
+			n.ID = NewID()
+		} else {
+			n.ID = q[0]
+			q = q[1:]
+		}
+		remaining[ids[i]] = q
 	}
-	if s.ActiveNodeID != "" && s.Node(s.ActiveNodeID) == nil {
+	s.Nodes = slices.Insert(kept, insert, nodes...)
+	if s.Node(s.ActiveNodeID) == nil {
 		s.ActiveNodeID = ""
 	}
-}
-
-func findMatchingNode(old []*model.Node, matched []bool, node *model.Node, sameTag bool) int {
-	identity := node.Identity()
-	for i, candidate := range old {
-		if matched[i] || candidate.Identity() != identity {
-			continue
-		}
-		if sameTag && candidate.Tag != node.Tag {
-			continue
-		}
-		return i
-	}
-	return -1
 }
 
 // ClearSubscription removes all nodes of the subscription but keeps the
@@ -359,17 +457,22 @@ func (s *Store) UniqueTag(tag string) string {
 // repairNodeTags makes stores written by older versions safe to load. The
 // generated config uses Node.Tag as the outbound tag, so duplicates and the
 // three tags reserved by BuildConfig prevent sing-box from starting.
-func (s *Store) repairNodeTags() {
+func (s *Store) repairNodeTags() bool {
+	dirty := false
 	seen := reservedNodeTags()
 	for _, n := range s.Nodes {
 		if n == nil {
 			continue
 		}
-		n.Tag = uniqueNodeTag(n.Tag, seen)
+		tag := uniqueNodeTag(n.Tag, seen)
+		dirty = dirty || tag != n.Tag
+		n.Tag = tag
 	}
+	return dirty
 }
 
-func (s *Store) repairNodeIDs() {
+func (s *Store) repairNodeIDs() bool {
+	dirty := false
 	seen := make(map[string]bool, len(s.Nodes))
 	for _, n := range s.Nodes {
 		if n == nil {
@@ -377,9 +480,11 @@ func (s *Store) repairNodeIDs() {
 		}
 		if n.ID == "" || seen[n.ID] {
 			n.ID = NewID()
+			dirty = true
 		}
 		seen[n.ID] = true
 	}
+	return dirty
 }
 
 func reservedNodeTags() map[string]bool {
