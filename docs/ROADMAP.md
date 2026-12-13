@@ -32,6 +32,9 @@ The full Go race suite passed, including all seven TUN namespace scenarios.
 The terminal smoke test, vet, build, Staticcheck and deadcode also passed.
 Host TUN, real sudo and live subscription requests were skipped.
 
+Additional regressions cover duplicate labels with reserved suffixes and
+cancellation of a running bootstrap HTTP request on manual selection.
+
 ### Faster latency checks
 
 - [x] TUI and CLI request one HTTPS delay test per node with a three-second

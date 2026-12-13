@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -267,5 +269,37 @@ func TestKeyCaseAndPaddedWidth(t *testing.T) {
 	}
 	if padRight("界", 4) != "界  " {
 		t.Fatal("incorrect display width")
+	}
+}
+
+func TestManualSelectionCancelsBootstrap(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(cancelled)
+	}))
+	defer server.Close()
+	a := newStateTestApp(t)
+	defer a.cancelBootstrap()
+	a.client = clash.New(server.URL, "")
+	a.store.AddManualNode(fixtureNode("Alpha"))
+	probe := a.pickBestNodeCmd()
+	result := make(chan tea.Msg, 1)
+	go func() { result <- probe() }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bootstrap never started")
+	}
+	_ = a.selectNodeCmd(a.store.Nodes[0])
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("selection did not cancel the HTTP request")
+	}
+	if msg := <-result; msg != nil {
+		t.Fatal("cancelled bootstrap emitted a result")
 	}
 }

@@ -627,9 +627,6 @@ type bestNodeMsg struct {
 	selection uint64
 }
 
-// pickBestNodeCmd delay-tests the active profile and returns a candidate.
-// The selector is changed later by selectBestNodeCmd in the normal selection
-// sequence, never from inside this probe worker.
 func (a *App) cancelBootstrap() {
 	if a.bootstrapCancel != nil {
 		a.bootstrapCancel()
@@ -637,6 +634,9 @@ func (a *App) cancelBootstrap() {
 	}
 }
 
+// pickBestNodeCmd delay-tests the active profile and returns a candidate.
+// The selector is changed later by selectBestNodeCmd in the normal selection
+// sequence, never from inside this probe worker.
 func (a *App) pickBestNodeCmd() tea.Cmd {
 	a.cancelBootstrap()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -678,6 +678,9 @@ func (a *App) pickBestNodeCmd() tea.Cmd {
 			}(tag)
 		}
 		wg.Wait()
+		if ctx.Err() != nil {
+			return nil
+		}
 		close(results)
 		best, bestMs := "", int(^uint(0)>>1)
 		for r := range results {
@@ -1884,7 +1887,7 @@ func (a *App) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if a.setIdx < settingsRows-1 {
 				a.setIdx++
 			}
-		case "enter", " ", "m", "y", "p":
+		case "enter", " ":
 			return a, a.applySetting(a.setIdx)
 		case "x":
 			// re-run the one-time tun caps grant for the core binary

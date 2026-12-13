@@ -505,10 +505,8 @@ func parseTUIC(u *url.URL) (map[string]any, error) {
 		"server":      host,
 		"server_port": port,
 		"uuid":        uuid,
+		"password":    password,
 		"tls":         tls,
-	}
-	if password != "" {
-		out["password"] = password
 	}
 	if cc := q.Get("congestion_control"); cc != "" {
 		out["congestion_control"] = cc

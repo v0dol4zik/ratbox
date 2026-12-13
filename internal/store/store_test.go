@@ -299,3 +299,14 @@ func TestPendingDeviceSurvivesFailedImport(t *testing.T) {
 		t.Fatal("pending registration was not transferred")
 	}
 }
+
+func TestRepeatedNamesSkipReservedSuffixes(t *testing.T) {
+	var s Store
+	nodes := []*model.Node{{Tag: "node #2"}, {Tag: "node"}, {Tag: "node"}, {Tag: "node #3"}, {Tag: "node"}}
+	s.AddSubscription("test", "https://example.test", nodes)
+	for i, want := range []string{"node #2", "node", "node #3", "node #3 #2", "node #4"} {
+		if nodes[i].Tag != want {
+			t.Fatalf("node %d = %q, want %q", i, nodes[i].Tag, want)
+		}
+	}
+}

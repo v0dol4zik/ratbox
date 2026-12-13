@@ -299,7 +299,7 @@ func ReplaceSubNodes(s *Store, sub *Subscription, nodes []*model.Node) {
 	for _, n := range s.Nodes {
 		if n.SubID != sub.ID {
 			kept = append(kept, n)
-			seen[n.Tag] = true
+			seen[n.Tag] = 2
 			continue
 		}
 		insert = min(insert, len(kept))
@@ -312,7 +312,6 @@ func ReplaceSubNodes(s *Store, sub *Subscription, nodes []*model.Node) {
 	for i, n := range nodes {
 		n.SubID, n.ID = sub.ID, ""
 		n.Tag = uniqueNodeTag(n.Tag, seen)
-		seen[n.Tag] = true
 		ids[i] = n.Identity()
 		k := key{ids[i], n.Tag}
 		if q := exact[k]; len(q) > 0 {
@@ -449,7 +448,7 @@ func (s *Store) SubName(id string) string {
 func (s *Store) UniqueTag(tag string) string {
 	seen := reservedNodeTags()
 	for _, n := range s.Nodes {
-		seen[n.Tag] = true
+		seen[n.Tag] = 2
 	}
 	return uniqueNodeTag(tag, seen)
 }
@@ -487,27 +486,26 @@ func (s *Store) repairNodeIDs() bool {
 	return dirty
 }
 
-func reservedNodeTags() map[string]bool {
-	return map[string]bool{
-		"ratbox": true, // main selector
-		"auto":   true, // urltest group
-		"direct": true, // direct outbound
-	}
+// A nonzero value reserves the name and records the next suffix to try.
+// A large subscription may contain thousands of nodes with the same label.
+func reservedNodeTags() map[string]int {
+	return map[string]int{"ratbox": 2, "auto": 2, "direct": 2}
 }
 
-func uniqueNodeTag(tag string, seen map[string]bool) string {
+func uniqueNodeTag(tag string, next map[string]int) string {
 	tag = textutil.Safe(tag)
 	if tag == "" {
 		tag = "node"
 	}
-	if !seen[tag] {
-		seen[tag] = true
+	if next[tag] == 0 {
+		next[tag] = 2
 		return tag
 	}
-	for i := 2; ; i++ {
+	for i := next[tag]; ; i++ {
 		candidate := fmt.Sprintf("%s #%d", tag, i)
-		if !seen[candidate] {
-			seen[candidate] = true
+		if next[candidate] == 0 {
+			next[tag] = i + 1
+			next[candidate] = 2
 			return candidate
 		}
 	}

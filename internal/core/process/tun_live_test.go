@@ -30,13 +30,13 @@ func TestLiveTUN(t *testing.T) {
 	if err != nil {
 		t.Fatal("fixture setup or core operation failed")
 	}
-	opts := StartOptions{Tun: true, Nodes: st.Nodes, TunStack: os.Getenv("RATBOX_TUN_STACK")}
-	if n := st.Node(st.ActiveNodeID); n != nil {
+	opts := StartOptions{Tun: true, Nodes: st.ProfileNodes(), TunStack: os.Getenv("RATBOX_TUN_STACK")}
+	if n := st.Node(st.ActiveNodeID); n != nil && st.InProfile(n) {
 		opts.ActiveTag = n.Tag
 	}
 	if tag := os.Getenv("RATBOX_TEST_NODE"); tag != "" {
 		found := false
-		for _, n := range st.Nodes {
+		for _, n := range opts.Nodes {
 			if n.Tag == tag {
 				opts.ActiveTag, found = tag, true
 				break
@@ -46,15 +46,7 @@ func TestLiveTUN(t *testing.T) {
 			t.Fatal("RATBOX_TEST_NODE not found")
 		}
 	}
-	t.Logf("testing host TUN, stack %q (store is read-only)", opts.TunStack)
-	if st.ActiveSubID != "" {
-		opts.Nodes = nil
-		for _, n := range st.Nodes {
-			if n.SubID == st.ActiveSubID || n.SubID == "" {
-				opts.Nodes = append(opts.Nodes, n)
-			}
-		}
-	}
+	t.Log("host diagnostic uses strict routing without auto_redirect or TUI DNS setup")
 	mgr, err := NewTestManager(st.CoreBinary, t.TempDir())
 	if err != nil {
 		t.Fatal("fixture setup or core operation failed")

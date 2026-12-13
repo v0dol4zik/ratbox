@@ -233,9 +233,7 @@ func (p clashProxy) outbound() (map[string]any, error) {
 			return nil, fmt.Errorf("missing uuid or password")
 		}
 		base["type"], base["uuid"] = "tuic", p.UUID
-		if p.Password != "" {
-			base["password"] = p.Password
-		}
+		base["password"] = p.Password
 		tls := map[string]any{"enabled": true, "server_name": p.Server}
 		if p.DisableSNI {
 			tls["disable_sni"] = true
